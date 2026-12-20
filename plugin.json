@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "RPC Transport Reachability",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Static transport-to-interface RPC exposure matrix",
+  "longdescription": "Reads the structured RPC server analysis the research workflow exports from Binary Ninja (the recovered RpcServerUseProtseq* call sites with their backward-sliced protocol-sequence and endpoint string arguments, and the registered-interface inventory with its RPC_IF_* flags) and crosses the two enumerations into a transport-to-interface exposure matrix. It parses no bytes and sends no RPC.\n\n## Features\n\n- Folds each UseProtseq / UseProtseqEp / UseProtseqIf / UseAllProtseqs call to its protocol-sequence family and decides whether that transport is reachable from off the host.\n- Crosses every transport against every registered interface and classifies the cell as local-only, runtime-enforced local, or network-exposed.\n- Flags raw-TCP endpoints with no endpoint ACL, null-session named pipes, unauthenticated network reach, and local-only contradictions (an interface left network-exposed while a sibling interface is marked RPC_IF_ALLOW_LOCAL_ONLY).\n- Summarises one-transport multiplexing of several interfaces and bind-all-protocol-sequences.\n- Detection only: it enumerates exposure and emits no exploit or request.\n\n## Usage\n\nUse the commands in `Plugins > RPC Transport Reachability`: Build Transport-To-Interface Matrix... (load an exported analysis JSON and show the matrix), Build Transport Matrix from View Metadata, and Export Transport Matrix... (write the full matrix as JSON). Settings are under `Settings > RPC Transport Reachability`.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}
