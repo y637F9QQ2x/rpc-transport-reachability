@@ -1,9 +1,11 @@
 """Plugin registration (settings and commands) and the command implementations.
 
 ``register`` is idempotent; the package entry point calls it once when Binary
-Ninja loads the plugin. Every command resolves its input (an analysis file the
-user picks, or this view's metadata) on the calling thread, then runs the pure
-core in a cancellable :class:`~binaryninja.BackgroundTaskThread`: the grid and
+Ninja loads the plugin. Every command asks for its filenames on the calling
+thread, then reads its input (the analysis file the user picked, or this view's
+metadata) and runs the pure core in a cancellable
+:class:`~binaryninja.BackgroundTaskThread`, since a size-capped file can still
+take long to read and decode: the grid and
 its JSON rendering are bounded (both the cell count and the serialized size are
 capped by :class:`~rpc_transport_reachability.core.model.Limits`), but at the
 caps that work is large enough that it must not block the UI thread, so it is
@@ -126,21 +128,49 @@ class _MatrixTask(binaryninja.BackgroundTaskThread):
     export); it stays ``None`` when the task is cancelled or fails.
     """
 
-    def __init__(self, bv: Any, analysis: Any, options: Options, *, destination: Optional[str] = None) -> None:
+    def __init__(self, bv: Any, analysis: Any, options: Options, *, destination: Optional[str] = None,
+                 source: Optional[str] = None, from_metadata: bool = False) -> None:
         super().__init__(f"{TITLE}: building the transport matrix", True)
         self.bv = bv
         self.analysis = analysis
         self.options = options
         self.destination = destination
+        #: An analysis file to read inside ``run``, or ``from_metadata`` to read
+        #: this view's metadata there; either replaces ``analysis``.
+        self.source = source
+        self.from_metadata = from_metadata
         self.result: Any = None
 
     def _raise_if_cancelled(self) -> None:
         if self.cancelled:
             raise AnalysisCancelled()
 
+    def _load(self) -> Any:
+        """The analysis to analyze, read here (off the UI thread) when a source was given."""
+        if self.source is not None:
+            self.progress = f"{TITLE}: reading the analysis file"
+            analysis = adapter.load_analysis_file(self.source)
+            self._raise_if_cancelled()
+            return analysis
+        if self.from_metadata:
+            self.progress = f"{TITLE}: reading the view metadata"
+            analysis = adapter.analysis_from_metadata(self.bv)
+            self._raise_if_cancelled()
+            if analysis is None:
+                adapter.show_message(TITLE, f"This view stores no analysis data under {adapter.METADATA_KEY}.",
+                                     warning=True)
+                adapter.log("warn", f"no analysis data under {adapter.METADATA_KEY}")
+            return analysis
+        return self.analysis
+
     def run(self) -> None:
         try:
-            report = build_matrix(self.analysis, should_cancel=self._raise_if_cancelled)
+            analysis = self._load()
+            if analysis is None and self.from_metadata:
+                return  # already reported by _load
+            self.progress = f"{TITLE}: building the transport matrix"
+            report = build_matrix(analysis, should_cancel=self._raise_if_cancelled)
+            _log_truncation(report)
             data = report_to_dict(report, should_cancel=self._raise_if_cancelled)
             if self.destination is None:
                 self._present(report)
@@ -151,7 +181,8 @@ class _MatrixTask(binaryninja.BackgroundTaskThread):
                 adapter.write_json(self.destination, text)
                 flagged = len(report.flagged_cells)
                 adapter.log("info", f"wrote the transport matrix ({flagged} flagged exposures) to {self.destination}")
-                adapter.show_message(TITLE, f"Wrote {flagged} flagged exposure(s) to {self.destination}.")
+                adapter.show_message(TITLE, f"Wrote {flagged} flagged exposure(s) to {self.destination}."
+                                     + _truncation_note(report))
                 self.result = self.destination
         except AnalysisCancelled:
             adapter.log("warn", f"{type(self).__name__}: cancelled")
@@ -172,7 +203,30 @@ class _MatrixTask(binaryninja.BackgroundTaskThread):
                                 markdown_report(report, title, include_clean=self.options.include_clean),
                                 plaintext_report(report, title, include_clean=self.options.include_clean))
         else:
-            adapter.show_message(TITLE, summary)
+            adapter.show_message(TITLE, summary + "." + _truncation_note(report))
+
+
+def _log_truncation(report: Any) -> None:
+    """Log every cap and truncation warning at warn level, so no dropped data goes unnoticed."""
+    for warning in report.warnings:
+        adapter.log("warn", warning)
+    if report.truncated and not report.warnings:
+        adapter.log("warn", "input truncated" + _seen_counts(report))
+
+
+def _seen_counts(report: Any) -> str:
+    return (f"; at least {report.protseqs_seen} protocol sequence(s) and {report.interfaces_seen} "
+            f"interface(s) were present")
+
+
+def _truncation_note(report: Any) -> str:
+    """A message-box suffix naming truncation and warnings ('' when there are none)."""
+    note = ""
+    if report.truncated:
+        note += " Input truncated" + _seen_counts(report) + "."
+    if report.warnings:
+        note += f" At least {len(report.warnings)} warning(s); see the log."
+    return note
 
 
 def _launch(task: _MatrixTask) -> Any:
@@ -191,19 +245,12 @@ def cmd_analyze_file(bv: Any) -> Optional[dict]:
     path = binaryninja.get_open_filename_input("Exported RPC server analysis (JSON)", "*.json")
     if not path:
         return None
-    analysis = adapter.load_analysis_file(_decode_path(path))
-    return _launch(_MatrixTask(bv, analysis, Options.from_settings()))
+    return _launch(_MatrixTask(bv, None, Options.from_settings(), source=_decode_path(path)))
 
 
 def cmd_analyze_metadata(bv: Any) -> Optional[dict]:
     """Report the transport exposure matrix of the analysis data stored in this view's metadata."""
-    analysis = adapter.analysis_from_metadata(bv)
-    if analysis is None:
-        adapter.show_message(TITLE, f"This view stores no analysis data under {adapter.METADATA_KEY}.",
-                             warning=True)
-        adapter.log("warn", f"no analysis data under {adapter.METADATA_KEY}")
-        return None
-    return _launch(_MatrixTask(bv, analysis, Options.from_settings()))
+    return _launch(_MatrixTask(bv, None, Options.from_settings(), from_metadata=True))
 
 
 def cmd_export_json(bv: Any) -> Optional[str]:
@@ -211,12 +258,12 @@ def cmd_export_json(bv: Any) -> Optional[str]:
     source = binaryninja.get_open_filename_input("Exported RPC server analysis (JSON)", "*.json")
     if not source:
         return None
-    analysis = adapter.load_analysis_file(_decode_path(source))
     destination = binaryninja.get_save_filename_input("Write the transport matrix to", "*.json",
                                                       "transport-matrix.json")
     if not destination:
         return None
-    return _launch(_MatrixTask(bv, analysis, Options.from_settings(), destination=_decode_path(destination)))
+    return _launch(_MatrixTask(bv, None, Options.from_settings(), destination=_decode_path(destination),
+                               source=_decode_path(source)))
 
 
 def _decode_path(value: Any) -> str:

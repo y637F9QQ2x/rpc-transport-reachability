@@ -133,3 +133,22 @@ def test_parse_protseqs_rejects_non_list():
 def test_parse_protseqs_rejects_non_mapping_entry():
     with pytest.raises(ParseError):
         parse_protseqs([["not", "a", "map"]], Limits())
+
+
+@pytest.mark.parametrize("api", [
+    "_RpcServerUseProtseqIfW@16",
+    "__imp__RpcServerUseProtseqIfExW@20",
+    "__imp_RpcServerUseProtseqIfA",
+    "_RpcServerUseAllProtseqsIf@12",
+])
+def test_decorated_interface_scoped_imports(api):
+    # Regression: an x86 stdcall '@N' suffix or an '__imp_' thunk prefix hid the
+    # If variant, so an interface-scoped bind was treated as process-wide.
+    assert parse_protseq_call({"api": api, "protseq": "ncalrpc"}, 0, 4096).interface_scoped
+
+
+def test_decorated_named_endpoint_and_bind_all_still_detected():
+    ep = parse_protseq_call({"api": "_RpcServerUseProtseqEpW@16", "protseq": "ncacn_ip_tcp"}, 0, 4096)
+    assert ep.has_endpoint and not ep.interface_scoped
+    everything = parse_protseq_call({"api": "__imp__RpcServerUseAllProtseqs@12"}, 0, 4096)
+    assert everything.binds_all and not everything.interface_scoped

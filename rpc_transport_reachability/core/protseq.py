@@ -85,6 +85,10 @@ DEFAULT_NULL_SESSION_PIPES = frozenset({
 })
 
 _WORD = re.compile(r"[^a-z0-9_]+")
+#: An x86 stdcall ``@<bytes>`` suffix, and leading underscores with an optional
+#: import-thunk ``__imp_`` prefix, on a decorated import name.
+_STDCALL_SUFFIX = re.compile(r"@\d+$")
+_IMPORT_PREFIX = re.compile(r"^_*(?:imp_+)?", re.IGNORECASE)
 
 
 def classify_protseq(raw: object) -> ProtseqFamily:
@@ -138,7 +142,8 @@ def _is_null_session_pipe(endpoint: str) -> bool:
 
 def _classify_api(api: str) -> "Tuple[bool, bool, bool]":
     """Return ``(binds_all, named_endpoint, interface_scoped)`` for an API name."""
-    token = re.sub(r"[^a-z0-9]+", "", api.lower())
+    name = _IMPORT_PREFIX.sub("", _STDCALL_SUFFIX.sub("", api.strip()))
+    token = re.sub(r"[^a-z0-9]+", "", name.lower())
     if token.startswith("rpcserver"):
         token = token[len("rpcserver"):]
     # Drop a trailing charset/variant suffix so Ep/Ex/If detection is stable.

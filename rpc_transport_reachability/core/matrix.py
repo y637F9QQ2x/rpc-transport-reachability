@@ -13,7 +13,8 @@ meant to keep local is answering remote callers. Only crossing the two
 enumerations does. The flags, per the public RPC documentation and CVE-2005-2150:
 
 * ``raw-tcp-no-endpoint-acl`` - a network-exposed interface reachable over
-  ``ncacn_ip_tcp``, whose endpoints carry no endpoint ACL.
+  ``ncacn_ip_tcp`` or over an ``RpcServerUseAllProtseqs`` bind-all, whose
+  endpoints carry no endpoint ACL.
 * ``null-session-pipe`` - a network-exposed interface over ``ncacn_np`` on a pipe
   known to be anonymously reachable, where the interface does not require
   authentication (no ``RPC_IF_ALLOW_SECURE_ONLY``).
@@ -34,6 +35,7 @@ The analysis is detection only: it enumerates exposure, it emits no exploit.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Callable, List, Optional, Tuple
 
 from .coerce import bounded_text, require_mapping
@@ -95,57 +97,116 @@ def _cell(protseq: Protseq, iface: Interface, local_only_intent: bool) -> Cell:
     return Cell(protseq.index, iface.index, Exposure.NETWORK_EXPOSED, tuple(flags), tuple(reasons))
 
 
-# Deliberate upper bounds on the compact-JSON byte cost of one serialized row,
-# used to clamp the grid before any cell is built so report_to_dict's output
-# stays under ``Limits.max_output_bytes``. Each constant over-estimates the real
-# cost, so the resulting output is always at or under the budget, never above it.
+# Deliberate upper bounds on the compact-JSON byte cost of the fixed parts of
+# one serialized row, used to clamp the grid before any cell is built so
+# report_to_dict's output stays under ``Limits.max_output_bytes``. The variable
+# parts (endpoints, labels, names, flag tokens, the module name) are charged by
+# their real escaped JSON length (:func:`_json_len`), never by their character
+# count, so control characters, quotes, backslashes and non-ASCII text cannot
+# push the output past the budget. The result is at or under the budget, except
+# when even one transport and one interface exceed it; that case is recorded in
+# the warnings.
 _CELL_FIXED_BYTES = 768          # keys, indices, exposure, flags and fixed reason text of one cell dict
 _CELL_DUPLICATION = 2            # a flagged cell is emitted a second time inside flagged_cells
 _PROTSEQ_FIXED_BYTES = 256       # fixed keys and scalars of one protseqs[] entry
 _INTERFACE_FIXED_BYTES = 272     # fixed keys of one interfaces[] entry, plus its network_exposed id
-_REPORT_FIXED_BYTES = 8192       # module name, counts, flag and exposure maps, summary flags, warnings
-_FLAG_TOKEN_BYTES = 32           # one rendered RPC_IF_* flag token in a list
+_REPORT_FIXED_BYTES = 8192       # counts, flag and exposure maps, summary flags, warnings
+_FLAG_SEPARATOR_BYTES = 2        # the ", " between two rendered flag tokens in a list
 
 
-def _interface_byte_budget(num_protseqs: int, max_endpoint: int, max_label: int, limits: Limits) -> int:
-    """Largest interface count whose grid keeps the estimated output within the byte budget."""
-    per_cell = _CELL_DUPLICATION * (_CELL_FIXED_BYTES + 2 * max_endpoint + max_label)
-    per_protseq = _PROTSEQ_FIXED_BYTES + 3 * limits.max_name_len
-    per_interface = (_INTERFACE_FIXED_BYTES + 3 * limits.max_name_len
-                     + limits.max_flags_per_interface * _FLAG_TOKEN_BYTES)
-    fixed = _REPORT_FIXED_BYTES + limits.max_name_len + num_protseqs * per_protseq
-    remaining = limits.max_output_bytes - fixed
-    if remaining <= 0:
-        return 1
-    denom = num_protseqs * per_cell + per_interface
-    if denom <= 0:
-        return limits.max_interfaces
-    return max(1, remaining // denom)
+def _json_len(text: str) -> int:
+    """Serialized byte length of ``text`` as a JSON string, quotes included.
 
-
-def _clamp_to_cell_budget(protseqs: Tuple[Protseq, ...], interfaces: Tuple[Interface, ...],
-                          limits: Limits) -> "Tuple[Tuple[Interface, ...], bool, int]":
-    """Reduce the interface count so the rectangular grid stays within both caps.
-
-    Returns ``(interfaces, truncated, full_count)``. The protseq and interface
-    lists are each already capped; this guards their product (the grid) against
-    two independent ceilings: ``max_cells`` (the cell count) and
-    ``max_output_bytes`` (the serialized size, estimated from the longest
-    endpoint and label actually present, so short names are not over-clamped).
-    Truncation is recorded, never silent.
+    ``ensure_ascii`` output is pure ASCII and is never shorter than the UTF-8
+    encoding of the ``ensure_ascii=False`` output (a ``\\uXXXX`` escape is 6
+    bytes, an astral surrogate pair 12, against at most 4 UTF-8 bytes), so this
+    bounds both renderings.
     """
-    full = len(interfaces)
-    count = len(protseqs)
-    if count == 0 or full == 0:
-        return interfaces, False, full
-    by_cells = max(1, limits.max_cells // count)
-    max_endpoint = max((len(protseq.endpoint) for protseq in protseqs), default=0)
-    max_label = max((len(iface.label) for iface in interfaces), default=0)
-    by_bytes = _interface_byte_budget(count, max_endpoint, max_label, limits)
-    allowed = min(by_cells, by_bytes)
-    if allowed >= full:
-        return interfaces, False, full
-    return interfaces[:allowed], True, full
+    return len(json.dumps(text))
+
+
+def _protseq_cost(protseq: Protseq) -> int:
+    return _PROTSEQ_FIXED_BYTES + _json_len(protseq.api) + _json_len(protseq.raw) + _json_len(protseq.endpoint)
+
+
+def _interface_cost(iface: Interface) -> int:
+    flags = sum(_json_len(token) + _FLAG_SEPARATOR_BYTES for token in iface.flags)
+    return (_INTERFACE_FIXED_BYTES + _json_len(iface.uuid) + _json_len(iface.name)
+            + _json_len(iface.label) + flags)
+
+
+def _cell_cost(endpoint_len: int, label_len: int) -> int:
+    # The endpoint is rendered in the cell and may be echoed again in a reason.
+    return _CELL_DUPLICATION * (_CELL_FIXED_BYTES + 2 * endpoint_len + label_len)
+
+
+def _clamp_grid(module: str, protseqs: Tuple[Protseq, ...], interfaces: Tuple[Interface, ...],
+                limits: Limits) -> "Tuple[Tuple[Protseq, ...], Tuple[Interface, ...], List[str], bool]":
+    """Reduce the grid so it stays within both caps; returns ``(protseqs, interfaces, warnings, truncated)``.
+
+    The protseq and interface lists are each already capped; this guards their
+    product (the grid) against two independent ceilings: ``max_cells`` (the cell
+    count) and ``max_output_bytes`` (the serialized size, from the real escaped
+    length of every endpoint, label, name and flag token present, so short
+    names are not over-clamped). The protseq list is clamped first, keeping
+    enough room for one interface; then the interface list. At least one
+    transport and one interface are always kept. Truncation is recorded, never
+    silent.
+    """
+    warnings: List[str] = []
+    if not protseqs or not interfaces:
+        return protseqs, interfaces, warnings, False
+    budget = limits.max_output_bytes
+    fixed = _REPORT_FIXED_BYTES + _json_len(module)
+    endpoint_lens = [_json_len(protseq.endpoint) for protseq in protseqs]
+    label_lens = [_json_len(iface.label) for iface in interfaces]
+    first_interface = _interface_cost(interfaces[0])
+
+    # Transports: by cell count (each kept transport holds at least one cell),
+    # then by bytes (each kept transport's row plus its cell with interface 0).
+    cell_cap = max(1, limits.max_cells)
+    keep_ps = min(len(protseqs), cell_cap)
+    used = fixed + first_interface
+    for position in range(keep_ps):
+        add = _protseq_cost(protseqs[position]) + _cell_cost(endpoint_lens[position], label_lens[0])
+        if position >= 1 and used + add > budget:
+            keep_ps = position
+            break
+        used += add
+    over_budget = used > budget
+    if keep_ps < len(protseqs):
+        warnings.append(
+            f"input binds at least {len(protseqs)} protocol sequence(s); only the first {keep_ps} were "
+            f"crossed against the interfaces to stay within the cell and output byte budgets"
+        )
+    kept_ps = protseqs[:keep_ps]
+
+    # Interfaces: by cell count, then by bytes over the kept transports.
+    by_cells = max(1, cell_cap // keep_ps)
+    endpoint_total = sum(endpoint_lens[:keep_ps])
+    base = fixed + sum(_protseq_cost(protseq) for protseq in kept_ps)
+    keep_if = min(len(interfaces), by_cells)
+    used = base
+    for position in range(keep_if):
+        row = (_interface_cost(interfaces[position])
+               + _CELL_DUPLICATION * (keep_ps * (_CELL_FIXED_BYTES + label_lens[position]) + 2 * endpoint_total))
+        if position >= 1 and used + row > budget:
+            keep_if = position
+            break
+        used += row
+    over_budget = over_budget or used > budget
+    if keep_if < len(interfaces):
+        warnings.append(
+            f"the full grid would hold at least {len(protseqs) * len(interfaces)} cells; only the first "
+            f"{keep_if} interface(s) were crossed against the transports"
+        )
+    if over_budget:
+        warnings.append(
+            f"the output byte budget of {budget} bytes is smaller than one transport and one interface "
+            f"need; the report may exceed it"
+        )
+    truncated = keep_ps < len(protseqs) or keep_if < len(interfaces)
+    return kept_ps, interfaces[:keep_if], warnings, truncated
 
 
 def build_matrix(analysis: Any, *, limits: Limits = DEFAULT_LIMITS,
@@ -179,25 +240,23 @@ def build_matrix(analysis: Any, *, limits: Limits = DEFAULT_LIMITS,
     # cell budget later drops the local-only one from the rendered grid.
     local_only_intent = any(iface.allow_local_only for iface in interfaces_all)
 
-    interfaces, cell_trunc, if_full = _clamp_to_cell_budget(protseqs, interfaces_all, limits)
-    if cell_trunc:
-        warnings.append(
-            f"the full grid would hold at least {len(protseqs) * if_full} cells; only the first "
-            f"{len(interfaces)} interface(s) were crossed against the transports"
-        )
+    grid_protseqs, interfaces, clamp_warnings, cell_trunc = _clamp_grid(module, protseqs, interfaces_all, limits)
+    warnings.extend(clamp_warnings)
 
     cells: List[Cell] = []
-    for protseq in protseqs:
+    for protseq in grid_protseqs:
         if should_cancel is not None:
             should_cancel()
         for iface in interfaces:
             cells.append(_cell(protseq, iface, local_only_intent))
 
+    # The bind-all summary reads every parsed transport, so a grid clamp that
+    # drops a bind-all call cannot erase the flag.
     summary_flags = _summary_flags(protseqs, cells)
 
     return MatrixReport(
         module=module,
-        protseqs=protseqs,
+        protseqs=grid_protseqs,
         interfaces=tuple(interfaces),
         cells=tuple(cells),
         summary_flags=summary_flags,

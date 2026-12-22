@@ -210,3 +210,89 @@ def test_tiny_output_budget_keeps_at_least_one_interface():
     }
     report = build_matrix(analysis, limits=Limits(max_output_bytes=100))
     assert report.truncated and len(report.interfaces) == 1
+
+
+def _serialized_sizes(result):
+    return len(json.dumps(result)), len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
+
+def test_output_byte_budget_counts_escaped_bytes_not_characters():
+    # Regression: the budget charged len(text) per field and a fixed 32 bytes per
+    # flag token, so control characters (6 bytes each as \u0001), astral
+    # characters (12 bytes under ensure_ascii, 4 in UTF-8) and long flag tokens
+    # pushed the real output to several times max_output_bytes.
+    limits = Limits(max_output_bytes=4 * 1024 * 1024)
+    analysis = {
+        "use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_np", "endpoint": "\x01" * 4096}],
+        "interfaces": [{"uuid": f"u{i}", "name": "\U0001F600" * 4000,
+                        "flags": [letter * 4000 for letter in "abcd"]} for i in range(400)],
+    }
+    result = build_transport_matrix(analysis, limits=limits)
+    assert result["truncated"] and result["interfaces_analyzed"] >= 1
+    ascii_size, utf8_size = _serialized_sizes(result)
+    assert ascii_size <= limits.max_output_bytes
+    assert utf8_size <= limits.max_output_bytes
+
+
+@pytest.mark.parametrize("budget", [60_000, 250_000, 1_000_000])
+def test_output_byte_budget_holds_for_quotes_backslashes_and_protseq_rows(budget):
+    # Every variable field (module, api, protseq, endpoint, uuid, name, flags) is
+    # full of characters JSON escapes, so the fixed per-row constants and the
+    # escaped field costs are both exercised; the protseq list is clamped too.
+    nasty = '"\\' * 40
+    analysis = {
+        "module": nasty,
+        "use_protseq_calls": [{"api": "RpcServerUseProtseqEp" + nasty, "protseq": "ncacn_np",
+                               "endpoint": nasty, "null_session": True}] * 64,
+        "interfaces": [{"uuid": nasty, "name": nasty, "flags": [nasty + str(j) for j in range(8)]}
+                       for _ in range(200)] + [{"uuid": "g", "flags": ["RPC_IF_ALLOW_LOCAL_ONLY"]}],
+    }
+    result = build_transport_matrix(analysis, limits=Limits(max_output_bytes=budget))
+    assert result["truncated"]
+    assert any("at least" in warning for warning in result["warnings"])
+    ascii_size, utf8_size = _serialized_sizes(result)
+    assert ascii_size <= budget and utf8_size <= budget
+
+
+def test_output_byte_budget_holds_for_many_short_flagged_cells():
+    # Short names: the fixed per-cell and per-row constants dominate; every cell
+    # carries the most flags and reasons a cell can (null-session pipe, not
+    # secure-only, local-only contradiction).
+    analysis = {
+        "use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_np", "endpoint": "\\pipe\\lsarpc"}] * 40,
+        "interfaces": [{"uuid": f"u{i}"} for i in range(400)] + [{"uuid": "g", "flags": ["RPC_IF_ALLOW_LOCAL_ONLY"]}],
+    }
+    budget = 300_000
+    result = build_transport_matrix(analysis, limits=Limits(max_output_bytes=budget))
+    assert result["truncated"]
+    assert len(json.dumps(result)) <= budget
+
+
+def test_tiny_output_budget_is_recorded_as_exceeded():
+    # A budget smaller than one transport and one interface cannot be met; the
+    # report still keeps one of each, and says so instead of claiming the cap held.
+    analysis = {
+        "use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_ip_tcp", "endpoint": "e"}] * 3,
+        "interfaces": [{"uuid": "only"}],
+    }
+    report = build_matrix(analysis, limits=Limits(max_output_bytes=100))
+    assert len(report.protseqs) == 1 and len(report.interfaces) == 1 and report.truncated
+    assert any("smaller than one transport and one interface" in warning for warning in report.warnings)
+    assert any("at least 3 protocol sequence" in warning for warning in report.warnings)
+
+
+def test_markdown_escapes_the_module_name():
+    # Regression: the module name was written verbatim, so a newline or a
+    # leading Markdown marker injected headings or table rows before the table.
+    report = build_matrix({
+        "module": "# Fake heading\n| a | b |\n| --- | --- |",
+        "use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_ip_tcp"}],
+        "interfaces": [{"uuid": "u", "name": "A"}],
+    })
+    md = markdown_report(report, "T")
+    lines = md.splitlines()
+    assert lines[2] == "\\# Fake heading \\| a \\| b \\| \\| --- \\| --- \\|"
+    assert not any(line.startswith("# Fake") for line in lines)
+    assert sum(1 for line in lines if line.startswith("| --- ")) == 1  # only the real table
+    plain = build_matrix({"module": "efslsaext.dll", "use_protseq_calls": [], "interfaces": []})
+    assert "efslsaext.dll" in markdown_report(plain, "T").splitlines()

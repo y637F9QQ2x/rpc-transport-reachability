@@ -201,3 +201,29 @@ def test_multiplex_scan_is_linear_on_an_all_local_only_grid():
     assert Flag.MULTIPLEXED_TRANSPORT not in report.summary_flags
     assert all(cell.exposure is not Exposure.NETWORK_EXPOSED for cell in report.cells)
     assert len(report.cells) <= 4096
+
+
+def test_cell_cap_is_enforced_when_protseqs_outnumber_it():
+    # Regression: with more transports than max_cells, at least one interface was
+    # kept per transport and the transport list was never clamped, so the grid
+    # exceeded max_cells with truncated still False.
+    report = build_matrix({
+        "use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_ip_tcp", "endpoint": str(i)}
+                              for i in range(8)],
+        "interfaces": [{"uuid": "u0"}],
+    }, limits=Limits(max_cells=2))
+    assert len(report.cells) <= 2 and len(report.protseqs) == 2
+    assert report.truncated and report.protseqs_seen == 8
+    assert any("at least 8 protocol sequence" in w for w in report.warnings)
+
+
+def test_binds_all_summary_survives_a_protseq_clamp():
+    # The bind-all summary reads every parsed transport, so a clamp that drops
+    # the RpcServerUseAllProtseqs call from the grid keeps the flag.
+    report = build_matrix({
+        "use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_ip_tcp"},
+                              {"api": "RpcServerUseAllProtseqs"}],
+        "interfaces": [{"uuid": "u0"}],
+    }, limits=Limits(max_cells=1))
+    assert len(report.protseqs) == 1 and report.truncated
+    assert Flag.BINDS_ALL_PROTSEQS in report.summary_flags

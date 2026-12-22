@@ -22,8 +22,8 @@ import re
 from types import MappingProxyType
 from typing import Any, List, Mapping, Tuple
 
-from .coerce import as_bool, as_sequence, bounded_text, fold_text, opt_int, require_mapping
-from .errors import LimitError
+from .coerce import DEFAULT_MAX_LEN, as_bool, as_sequence, bounded_text, fold_text, opt_int, require_mapping
+from .errors import LimitError, ParseError
 from .model import Interface, Limits
 
 __all__ = [
@@ -48,15 +48,21 @@ FLAG_BITS: Mapping[str, int] = MappingProxyType({
 })
 
 _NON_WORD = re.compile(r"[^a-z0-9]+")
+#: Separators between flag names in one OR-expression string, as a decompiler
+#: renders the RegisterIf flag argument (``RPC_IF_A | RPC_IF_B``).
+_FLAG_SEPARATORS = re.compile(r"[|+,]")
+#: How many characters of an unrecognized flag token a warning echoes.
+_WARN_TOKEN_CHARS = 64
 
 
-def normalize_flag(raw: object) -> str:
+def normalize_flag(raw: object, max_len: int = DEFAULT_MAX_LEN) -> str:
     """Fold an ``RPC_IF_*`` flag name to a canonical lowercase token.
 
     ``RPC_IF_ALLOW_LOCAL_ONLY`` and ``ALLOW_LOCAL_ONLY`` both fold to
-    ``allow_local_only``. Total: an oversized or non-string value folds to ``""``.
+    ``allow_local_only``. Total: an oversized (over ``max_len``) or non-string
+    value folds to ``""``.
     """
-    text = fold_text(raw).strip().lower()
+    text = fold_text(raw, max_len).strip().lower()
     text = _NON_WORD.sub("_", text).strip("_")
     if text.startswith("rpc_if_"):
         text = text[len("rpc_if_"):]
@@ -72,26 +78,70 @@ def flags_from_bitmask(value: int) -> Tuple[str, ...]:
     return tuple(token for token, bit in sorted(FLAG_BITS.items(), key=lambda kv: kv[1]) if value & bit)
 
 
-def _parse_flags(raw_flags: Any, max_flags: int, max_name_len: int, where: str) -> Tuple[str, ...]:
-    if isinstance(raw_flags, bool):
-        return ()
-    if isinstance(raw_flags, int):
-        return flags_from_bitmask(raw_flags)
-    if isinstance(raw_flags, str):
-        parsed = opt_int(raw_flags, max_name_len, where)
-        if parsed is not None:
-            return flags_from_bitmask(parsed)
-        token = normalize_flag(raw_flags)
-        return (token,) if token else ()
-    items = as_sequence(raw_flags, where)
-    if len(items) > max_flags:
-        raise LimitError(f"more than {max_flags} interface flags", where=where)
+def _string_flag_tokens(text: str, max_name_len: int, where: str) -> List[str]:
+    """Tokens of one flag string: a number, a flag name, or an OR-expression of them."""
+    parsed = opt_int(text, max_name_len, where)
+    if parsed is not None:
+        return list(flags_from_bitmask(parsed))
     tokens: List[str] = []
-    for item in items:
-        token = normalize_flag(item)
-        if token and token not in tokens:
+    for piece in _FLAG_SEPARATORS.split(text):
+        number = opt_int(piece, max_name_len, where)
+        if number is not None:
+            tokens.extend(flags_from_bitmask(number))
+            continue
+        token = normalize_flag(piece, max_name_len)
+        if token:
             tokens.append(token)
-    return tuple(tokens)
+    return tokens
+
+
+def _parse_flags(raw_flags: Any, max_flags: int, max_name_len: int,
+                 where: str) -> "Tuple[Tuple[str, ...], Tuple[str, ...]]":
+    """Return ``(tokens, unrecognized)`` for one interface's ``flags`` value.
+
+    ``unrecognized`` lists the tokens (and folded-away values) that are not a
+    known ``RPC_IF_*`` flag, so the caller can warn instead of losing them.
+    """
+    if isinstance(raw_flags, bool):
+        return (), ()
+    if isinstance(raw_flags, int):
+        return flags_from_bitmask(raw_flags), ()
+    unusable: List[str] = []
+    if isinstance(raw_flags, str):
+        found = _string_flag_tokens(raw_flags, max_name_len, where)
+    else:
+        items = as_sequence(raw_flags, where)
+        if len(items) > max_flags:
+            raise LimitError(f"more than {max_flags} interface flags", where=where)
+        found = []
+        for item in items:
+            if isinstance(item, bool):
+                continue
+            if isinstance(item, int):
+                # A bit word inside the list (flags: [0x20]). An integer too large
+                # to render folds to nothing, so record it rather than drop it.
+                try:
+                    number = opt_int(item, max_name_len, where)
+                except ParseError:
+                    unusable.append("(oversized integer)")
+                    continue
+                found.extend(flags_from_bitmask(number if number is not None else 0))
+            elif isinstance(item, str):
+                found.extend(_string_flag_tokens(bounded_text(item, max_name_len, where), max_name_len, where))
+            else:
+                token = normalize_flag(item, max_name_len)
+                if token:
+                    found.append(token)
+    tokens: List[str] = []
+    distinct = set()
+    for token in found:
+        if token not in distinct:
+            distinct.add(token)
+            tokens.append(token)
+            if len(tokens) > max_flags:
+                raise LimitError(f"more than {max_flags} interface flags", where=where)
+    unrecognized = [token for token in tokens if token not in FLAG_BITS] + unusable
+    return tuple(tokens), tuple(unrecognized)
 
 
 def parse_interface(entry: Mapping[str, Any], index: int, max_name_len: int, max_flags: int) -> Interface:
@@ -102,10 +152,16 @@ def parse_interface(entry: Mapping[str, Any], index: int, max_name_len: int, max
     ``allow_local_only`` and ``allow_secure_only``, may also be given directly as
     booleans and override whatever the flag list says.
     """
+    return _parse_interface_entry(entry, index, max_name_len, max_flags)[0]
+
+
+def _parse_interface_entry(entry: Mapping[str, Any], index: int, max_name_len: int,
+                           max_flags: int) -> "Tuple[Interface, Tuple[str, ...]]":
+    """:func:`parse_interface` plus the entry's unrecognized flag tokens."""
     where = f"interfaces[{index}]"
     uuid = bounded_text(entry.get("uuid") or entry.get("uuid_str") or entry.get("iid"), max_name_len, where)
     name = bounded_text(entry.get("name") or entry.get("interface"), max_name_len, where)
-    flags = _parse_flags(entry.get("flags"), max_flags, max_name_len, where)
+    flags, unrecognized = _parse_flags(entry.get("flags"), max_flags, max_name_len, where)
 
     allow_local_only = "allow_local_only" in flags
     secure_only = "allow_secure_only" in flags
@@ -114,7 +170,7 @@ def parse_interface(entry: Mapping[str, Any], index: int, max_name_len: int, max
     if "secure_only" in entry:
         secure_only = as_bool(entry.get("secure_only"))
 
-    return Interface(
+    iface = Interface(
         index=index,
         uuid=uuid,
         name=name,
@@ -122,6 +178,7 @@ def parse_interface(entry: Mapping[str, Any], index: int, max_name_len: int, max
         allow_local_only=allow_local_only,
         secure_only=secure_only,
     )
+    return iface, unrecognized
 
 
 def parse_interfaces(raw_interfaces: Any, limits: Limits) -> "Tuple[Tuple[Interface, ...], Tuple[str, ...], bool, int]":
@@ -144,7 +201,21 @@ def parse_interfaces(raw_interfaces: Any, limits: Limits) -> "Tuple[Tuple[Interf
             f"{limits.max_interfaces} were analyzed"
         )
     interfaces: List[Interface] = []
+    unrecognized_count = 0
+    first_unrecognized = ""
     for index, entry in enumerate(processed):
         item = require_mapping(entry, f"interfaces[{index}]")
-        interfaces.append(parse_interface(item, index, limits.max_name_len, limits.max_flags_per_interface))
+        iface, unrecognized = _parse_interface_entry(item, index, limits.max_name_len,
+                                                     limits.max_flags_per_interface)
+        interfaces.append(iface)
+        if unrecognized and not unrecognized_count:
+            first_unrecognized = f"interfaces[{index}] '{unrecognized[0][:_WARN_TOKEN_CHARS]}'"
+        unrecognized_count += len(unrecognized)
+    if unrecognized_count:
+        # One bounded warning for the whole inventory, never one per token, so a
+        # hostile inventory cannot inflate the report through its warnings.
+        warnings.append(
+            f"at least {unrecognized_count} unrecognized RPC_IF flag value(s) were kept as given but do "
+            f"not affect exposure (first: {first_unrecognized})"
+        )
     return tuple(interfaces), tuple(warnings), truncated, seen

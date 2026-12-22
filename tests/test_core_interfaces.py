@@ -113,3 +113,74 @@ def test_parse_interfaces_rejects_non_list():
 def test_parse_interfaces_rejects_non_mapping_entry():
     with pytest.raises(ParseError):
         parse_interfaces(["just a string"], Limits())
+
+
+def _parse_one(entry, limits=None):
+    interfaces, warnings, _truncated, _seen = parse_interfaces([entry], limits or Limits())
+    return interfaces[0], warnings
+
+
+@pytest.mark.parametrize("flags", [
+    "RPC_IF_ALLOW_LOCAL_ONLY | RPC_IF_ALLOW_SECURE_ONLY",
+    "RPC_IF_ALLOW_SECURE_ONLY|RPC_IF_ALLOW_LOCAL_ONLY",
+    "(RPC_IF_ALLOW_LOCAL_ONLY + RPC_IF_ALLOW_SECURE_ONLY)",
+    "RPC_IF_ALLOW_LOCAL_ONLY, RPC_IF_ALLOW_SECURE_ONLY",
+    "0x20 | RPC_IF_ALLOW_SECURE_ONLY",
+    ["RPC_IF_ALLOW_LOCAL_ONLY | RPC_IF_ALLOW_SECURE_ONLY"],
+    [0x20, 0x08],
+    [0x28],
+    ["0x20", "RPC_IF_ALLOW_SECURE_ONLY"],
+])
+def test_or_expressions_and_integer_items_are_understood(flags):
+    # Regression: an OR-expression string folded to one junk token and an int
+    # list item to '32', so a local-only, secure-only interface looked exposed.
+    iface, warnings = _parse_one({"uuid": "u", "flags": flags})
+    assert iface.allow_local_only and iface.secure_only
+    assert set(iface.flags) == {"allow_local_only", "allow_secure_only"}
+    assert warnings == ()
+
+
+def test_or_expression_cell_is_not_network_exposed():
+    from rpc_transport_reachability.core.matrix import build_matrix
+    from rpc_transport_reachability.core.model import Exposure
+
+    report = build_matrix({
+        "use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_ip_tcp"}],
+        "interfaces": [{"uuid": "a", "flags": "RPC_IF_ALLOW_LOCAL_ONLY | RPC_IF_ALLOW_SECURE_ONLY"},
+                       {"uuid": "b", "flags": [0x20]}],
+    })
+    assert [cell.exposure for cell in report.cells] == [Exposure.LOCAL_ENFORCED, Exposure.LOCAL_ENFORCED]
+
+
+def test_unrecognized_flags_are_kept_and_warned():
+    iface, warnings = _parse_one({"uuid": "u", "flags": ["RPC_IF_ALLOW_LOCAL_ONLY", "RPC_IF_BOGUS", 10 ** 5000]})
+    assert iface.allow_local_only and "bogus" in iface.flags
+    assert len(warnings) == 1
+    assert "at least 2 unrecognized RPC_IF flag" in warnings[0] and "interfaces[0] 'bogus'" in warnings[0]
+
+
+def test_unrecognized_flag_warning_is_one_bounded_line():
+    entries = [{"uuid": f"u{i}", "flags": ["X" * 4000 + str(j) for j in range(8)]} for i in range(50)]
+    _interfaces, warnings, _truncated, _seen = parse_interfaces(entries, Limits())
+    assert len(warnings) == 1 and len(warnings[0]) < 300
+    assert "at least 400 unrecognized" in warnings[0]
+
+
+def test_oversize_flag_list_item_raises_instead_of_vanishing():
+    # Regression: a flag string past 4096 characters folded to '' and was
+    # dropped silently, changing the interface's local-only state.
+    with pytest.raises(ParseError):
+        parse_interface({"uuid": "u", "flags": ["RPC_IF_ALLOW_LOCAL_ONLY" + " " * 5000]}, 0, 4096, 256)
+
+
+def test_flag_items_honor_the_caller_name_length():
+    # A flag token is bounded by the caller's max_name_len, not the fixed default.
+    with pytest.raises(ParseError):
+        parse_interface({"uuid": "u", "flags": ["A" * 100]}, 0, 64, 256)
+    assert normalize_flag("A" * 100, 64) == ""
+    assert normalize_flag("RPC_IF_OLE", 64) == "ole"
+
+
+def test_or_expression_respects_the_flag_cap():
+    with pytest.raises(LimitError):
+        parse_interface({"uuid": "u", "flags": " | ".join(f"F{i}" for i in range(10))}, 0, 4096, 4)

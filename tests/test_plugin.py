@@ -149,3 +149,94 @@ def test_title_for_handles_missing_file():
 
     assert plugin._title_for(Broken()) == "RPC Transport Reachability"
     assert plugin._title_for(binaryninja.BinaryView("a/b/c.bin")) == "RPC Transport Reachability: c.bin"
+
+
+TRUNCATING = {
+    "use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_ip_tcp", "endpoint": str(i)}
+                          for i in range(600)],  # past the 512 transport cap
+    "interfaces": [{"uuid": "u", "flags": ["RPC_IF_BOGUS"]}],
+}
+
+
+def _warns():
+    return [text for level, text, _log in binaryninja.LOG if level == "warn"]
+
+
+def test_truncation_and_warnings_are_logged_at_warn(tmp_path):
+    # Regression: cap and truncation warnings stayed in the report and never
+    # reached the log at warn level, so the export path dropped data unseen.
+    binaryninja.queue_response("open", _write(tmp_path, TRUNCATING))
+    out = tmp_path / "matrix.json"
+    binaryninja.queue_response("save", str(out))
+    plugin.cmd_export_json(binaryninja.BinaryView())
+    warns = _warns()
+    assert any("at least 600 UseProtseq" in text for text in warns)
+    assert any("unrecognized RPC_IF flag" in text for text in warns)
+    assert json.loads(out.read_text(encoding="utf-8"))["truncated"]
+
+
+def test_truncation_is_named_in_the_summary_message(tmp_path):
+    plugin.register()
+    binaryninja.Settings().set_bool("rpc_transport_reachability.showReport", False)
+    binaryninja.UI_ENABLED = True
+    binaryninja.queue_response("open", _write(tmp_path, TRUNCATING))
+    plugin.cmd_analyze_file(binaryninja.BinaryView())
+    text = " ".join(str(message) for message in binaryninja.MESSAGES)
+    assert "at least 600 protocol sequence(s)" in text and "warning(s)" in text
+
+
+def test_clean_run_logs_no_truncation_warning(tmp_path):
+    binaryninja.queue_response("open", _write(tmp_path, ANALYSIS))
+    plugin.cmd_analyze_file(binaryninja.BinaryView())
+    assert _warns() == []
+
+
+def test_analysis_file_is_read_inside_the_background_task(tmp_path, monkeypatch):
+    # Regression: the file read and json.loads ran on the calling (UI) thread
+    # before the task started. The command must only hand the path over.
+    reads = []
+    real = plugin.adapter.load_analysis_file
+    monkeypatch.setattr(plugin.adapter, "load_analysis_file", lambda path: reads.append(path) or real(path))
+    launched = []
+    monkeypatch.setattr(plugin, "_launch", lambda task: launched.append(task))
+    binaryninja.queue_response("open", _write(tmp_path, ANALYSIS))
+    plugin.cmd_analyze_file(binaryninja.BinaryView())
+    assert reads == [] and launched and launched[0].source
+    task = launched[0]
+    task.start()
+    assert len(reads) == 1 and task.result["cells_analyzed"] == 2
+    assert any("reading the analysis file" in text for text in task.progress_history)
+
+
+def test_export_reads_the_source_inside_the_background_task(tmp_path, monkeypatch):
+    reads = []
+    real = plugin.adapter.load_analysis_file
+    monkeypatch.setattr(plugin.adapter, "load_analysis_file", lambda path: reads.append(path) or real(path))
+    launched = []
+    monkeypatch.setattr(plugin, "_launch", lambda task: launched.append(task))
+    binaryninja.queue_response("open", _write(tmp_path, ANALYSIS))
+    binaryninja.queue_response("save", str(tmp_path / "out.json"))
+    plugin.cmd_export_json(binaryninja.BinaryView())
+    assert reads == [] and launched
+    launched[0].start()
+    assert len(reads) == 1 and (tmp_path / "out.json").exists()
+
+
+def test_metadata_is_read_inside_the_background_task(monkeypatch):
+    reads = []
+    real = plugin.adapter.analysis_from_metadata
+    monkeypatch.setattr(plugin.adapter, "analysis_from_metadata", lambda bv: reads.append(bv) or real(bv))
+    launched = []
+    monkeypatch.setattr(plugin, "_launch", lambda task: launched.append(task))
+    bv = binaryninja.BinaryView()
+    bv.store_metadata(plugin.adapter.METADATA_KEY, ANALYSIS)
+    plugin.cmd_analyze_metadata(bv)
+    assert reads == [] and launched
+    launched[0].start()
+    assert len(reads) == 1 and launched[0].result["flagged_cells"]
+
+
+def test_unreadable_file_inside_the_task_is_reported(tmp_path):
+    binaryninja.queue_response("open", str(tmp_path / "missing.json"))
+    assert plugin.cmd_analyze_file(binaryninja.BinaryView()) is None
+    assert any(level == "error" and "could not read" in text for level, text, _log in binaryninja.LOG)

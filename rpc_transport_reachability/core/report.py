@@ -144,6 +144,19 @@ def _escape(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ").replace("\r", " ")
 
 
+#: Characters that open a Markdown block (heading, quote, list, setext rule,
+#: code fence) when they start a line.
+_BLOCK_MARKERS = "#>-+*=`~"
+
+
+def _escape_line(text: str) -> str:
+    """Escape ``text`` for use as a whole Markdown line, so it cannot open a block."""
+    line = _escape(text).strip()
+    if line[:1] and line[0] in _BLOCK_MARKERS:
+        line = "\\" + line
+    return line
+
+
 def _flag_text(cell: Cell) -> str:
     return ", ".join(_FLAG_LABEL[flag] for flag in cell.flags) or "-"
 
@@ -152,7 +165,7 @@ def markdown_report(report: MatrixReport, title: str, *, include_clean: bool = F
     """A Markdown summary of the exposure matrix, flagged cells first."""
     lines: List[str] = [f"# {_escape(title)}", ""]
     module = report.module or "(unnamed module)"
-    lines.append(module)
+    lines.append(_escape_line(module))
     lines.append("")
     lines.append(
         f"{len(report.protseqs)} protocol sequence(s), {len(report.interfaces)} interface(s), "

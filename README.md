@@ -19,7 +19,8 @@ transport-by-interface cell the plugin decides the exposure (local-only,
 runtime-enforced local, or network-exposed) and flags:
 
 - `raw-tcp-no-endpoint-acl`: a network-exposed interface reachable over
-  `ncacn_ip_tcp`, whose endpoints carry no endpoint ACL;
+  `ncacn_ip_tcp` or over an `RpcServerUseAllProtseqs` bind-all, whose endpoints
+  carry no endpoint ACL;
 - `null-session-pipe`: a network-exposed interface over `ncacn_np` on a pipe
   known to be anonymously reachable, where the interface is not secure-only;
 - `unauthenticated-network`: any network-exposed interface that does not require
@@ -185,7 +186,7 @@ Opt-in environment variables for the tests:
 | Variable | Effect |
 | --- | --- |
 | `BN_INSTALL_DIR` | path to a Binary Ninja installation, so `tests/test_api_conformance.py` can check the API surface instead of skipping |
-| `RPC_TRANSPORT_REACHABILITY_PERF` | enable the opt-in wall-clock timing assertions (off by default so shared CI runners do not fail on timing) |
+| `RPC_TRANSPORT_REACHABILITY_PERF` | reserved for opt-in wall-clock timing assertions; the suite has none today, so setting it changes nothing (any future timing check stays behind it so shared CI runners do not fail on timing) |
 
 ## License
 
