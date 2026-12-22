@@ -313,12 +313,21 @@ def _ungated_timing_asserts(tree: ast.AST) -> list:
         for alias in node.names
         if alias.name in CLOCKS
     }
+    # The names the time module itself is bound to: "time", plus every
+    # "import time as t" alias, so t.perf_counter() is caught too.
+    modules = {"time"} | {
+        alias.asname
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if alias.name == "time" and alias.asname
+    }
 
     def reads_clock(expr: ast.AST, derived: set) -> bool:
         for node in ast.walk(expr):
             if isinstance(node, ast.Call):
                 func = node.func
-                if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "time":
+                if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in modules:
                     if func.attr in CLOCKS:
                         return True
                 if isinstance(func, ast.Name) and func.id in imported:
@@ -386,6 +395,18 @@ def test_the_timing_check_catches_every_form():
     gated = ("import os, time\nstarted = time.perf_counter()\nif os.environ.get('RPC_TRANSPORT_REACHABILITY_PERF'):\n"
              "    assert time.perf_counter() - started < 30")
     assert _ungated_timing_asserts(ast.parse(gated)) == []
+
+
+def test_the_timing_check_catches_a_module_alias():
+    aliased = "import time as t\nstarted = t.perf_counter()\nassert t.perf_counter() - started < 30"
+    assert _ungated_timing_asserts(ast.parse(aliased))
+    direct = "import time as clock\nassert clock.monotonic() < 5"
+    assert _ungated_timing_asserts(ast.parse(direct))
+    gated = ("import os\nimport time as t\nstarted = t.perf_counter()\n"
+             "if os.environ.get('RPC_TRANSPORT_REACHABILITY_PERF'):\n    assert t.perf_counter() - started < 30")
+    assert _ungated_timing_asserts(ast.parse(gated)) == []
+    unrelated = "import other as t\nassert t.perf_counter() < 5"
+    assert _ungated_timing_asserts(ast.parse(unrelated)) == []
 
 
 MACHINE_PATHS = tuple(a + b for a, b in ((b"/ho", b"me/"), (b"/Us", b"ers/"), (b":\\Us", b"ers"),

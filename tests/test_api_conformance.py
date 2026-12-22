@@ -84,6 +84,10 @@ SIGNATURES = [
     ("settings.py", "Settings", "register_setting", ["key", "properties"]),
     ("settings.py", "Settings", "contains", ["key"]),
     ("settings.py", "Settings", "get_bool", ["key", "resource"]),
+    ("settings.py", "Settings", "get_string", ["key", "resource"]),
+    ("plugin.py", "BackgroundTaskThread", "__init__", ["initial_progress_text", "can_cancel"]),
+    ("plugin.py", "BackgroundTask", "progress", None),
+    ("plugin.py", "BackgroundTask", "cancelled", None),
     ("settings.py", "Settings", "set_bool", ["key", "value", "resource", "scope"]),
     ("settings.py", "Settings", "set_string", ["key", "value", "resource", "scope"]),
     ("binaryview.py", "BinaryView", "query_metadata", ["key"]),
@@ -91,8 +95,8 @@ SIGNATURES = [
     ("binaryview.py", "BinaryView", "show_markdown_report", ["title", "contents", "plaintext"]),
     ("binaryview.py", "BinaryView", "file", []),
     ("filemetadata.py", "FileMetadata", "filename", None),
-    ("interaction.py", None, "get_open_filename_input", ["prompt"]),
-    ("interaction.py", None, "get_save_filename_input", ["prompt"]),
+    ("interaction.py", None, "get_open_filename_input", ["prompt", "ext"]),
+    ("interaction.py", None, "get_save_filename_input", ["prompt", "ext", "default_name"]),
     ("interaction.py", None, "show_message_box", ["title", "text", "buttons", "icon"]),
     ("__init__.py", None, "core_ui_enabled", []),
     ("log.py", None, "log_debug", ["text", "logger"]),
@@ -136,6 +140,33 @@ def test_fake_enum_values_match(name):
     real = _enum_values("enums.py", name)
     for member_ in getattr(fake, name):
         assert real.get(member_.name) == member_.value, (name, member_.name)
+
+
+#: The enum members the glue modules use, which must exist in the real enums.
+USED_ENUM_MEMBERS = [
+    ("MessageBoxButtonSet", "OKButtonSet"),
+    ("MessageBoxIcon", "InformationIcon"),
+    ("MessageBoxIcon", "WarningIcon"),
+    ("MessageBoxIcon", "ErrorIcon"),
+]
+
+
+@pytest.mark.parametrize("enum_name, member_name", USED_ENUM_MEMBERS, ids=lambda value: str(value))
+def test_used_enum_members_exist_in_the_real_api(enum_name, member_name):
+    assert member_name in _enum_values("enums.py", enum_name)
+    assert hasattr(getattr(fake, enum_name), member_name)
+
+
+def test_used_enum_members_cover_the_glue():
+    used = set()
+    for name in ("bn_adapter.py", "plugin.py"):
+        with open(os.path.join(ROOT, "rpc_transport_reachability", name), encoding="utf-8") as handle:
+            for node in ast.walk(ast.parse(handle.read())):
+                if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute)
+                        and isinstance(node.value.value, ast.Name) and node.value.value.id == "binaryninja"
+                        and node.value.attr in {"MessageBoxButtonSet", "MessageBoxIcon"}):
+                    used.add((node.value.attr, node.attr))
+    assert used and used <= set(USED_ENUM_MEMBERS), sorted(used - set(USED_ENUM_MEMBERS))
 
 
 def _star_exports():

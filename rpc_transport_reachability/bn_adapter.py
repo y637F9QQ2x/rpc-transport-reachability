@@ -2,14 +2,14 @@
 
 This module and ``plugin.py`` are the only ones that import ``binaryninja``.
 
-RPC Transport Reachability is a ``bn_analysis`` plugin: it consumes the
-structured analysis the research workflow exports from Binary Ninja (the
-recovered ``RpcServerUseProtseq*`` call sites with their backward-sliced
-protocol-sequence and endpoint string arguments, and the registered-interface
-inventory with its ``RPC_IF_*`` flags), it does not parse the binary's bytes
-itself. This adapter therefore only reads that exported JSON (from a file the
-user picks or from a view-metadata key the workflow writes), hands it to the
-pure core, and shows or writes the result; the core makes every decision.
+RPC Transport Reachability is a ``bn_analysis`` plugin: it consumes structured
+analysis data produced by any exporter that writes the documented input schema
+(the recovered ``RpcServerUseProtseq*`` call sites with their protocol-sequence
+and endpoint string arguments, and the registered-interface inventory with its
+``RPC_IF_*`` flags); it does not parse the binary's bytes itself. This adapter
+therefore only reads that JSON (from a file the user picks or from a
+view-metadata key an exporter writes), hands it to the pure core, and shows or
+writes the result; the core makes every decision.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ __all__ = [
     "analysis_from_metadata",
     "load_analysis_file",
     "log",
+    "metadata_problem",
     "show_message",
     "show_report",
     "ui_enabled",
@@ -35,7 +36,7 @@ __all__ = [
 ]
 
 LOGGER_NAME = "RPC Transport Reachability"
-#: View-metadata key the research workflow may write the exported analysis under.
+#: View-metadata key an exporter may write the analysis data under.
 METADATA_KEY = "rpc_transport_reachability.analysis"
 #: Hard cap on the size of an analysis JSON file the plugin will read (16 MiB).
 MAX_FILE_BYTES = 16 * 1024 * 1024
@@ -128,6 +129,34 @@ def analysis_from_metadata(bv: Any, key: str = METADATA_KEY) -> Optional[Any]:
         except ParseError:
             return None
     return value if isinstance(value, dict) else None
+
+
+def metadata_problem(bv: Any, key: str = METADATA_KEY) -> Optional[str]:
+    """Why the data under ``key`` cannot be analyzed, or ``None`` when it is absent or usable.
+
+    :func:`analysis_from_metadata` folds every failure to ``None``; this tells an
+    absent key (``None``) apart from a malformed value (invalid JSON, a value
+    that is not a JSON object) or a metadata backend failure, so the caller can
+    show the real error instead of "no analysis data".
+    """
+    getter = getattr(bv, "query_metadata", None) if bv is not None else None
+    if not callable(getter):
+        return None
+    try:
+        value = getter(key)
+    except KeyError:
+        return None
+    except Exception as exc:  # a backend failure is not "absent"
+        return f"could not read metadata {key}: {exc}"
+    if isinstance(value, str):
+        try:
+            _coerce_json(value, f"metadata {key}")
+        except ParseError as exc:
+            return str(exc)
+        return None
+    if isinstance(value, dict):
+        return None
+    return f"metadata {key} holds a {type(value).__name__}, not a JSON object describing one RPC server module"
 
 
 def write_json(path: str, text: str) -> None:

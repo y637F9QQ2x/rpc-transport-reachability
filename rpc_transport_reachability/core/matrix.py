@@ -1,7 +1,7 @@
 """Cross the recovered transports with the interface inventory into an exposure grid.
 
 This is the higher-order analysis the plugin adds over the generic IL-search and
-backward-slice primitives the research workflow already has: it joins the
+backward-slice primitives an exporter uses to recover its input: it joins the
 protocol-sequence bindings (:mod:`.protseq`) with the registered-interface
 inventory and its ``RPC_IF_*`` flags (:mod:`.interfaces`) into a transport by
 interface matrix, and raises a logic-contradiction flag on each cell and on the
@@ -16,10 +16,15 @@ enumerations does. The flags, per the public RPC documentation and CVE-2005-2150
   ``ncacn_ip_tcp`` or over an ``RpcServerUseAllProtseqs`` bind-all, whose
   endpoints carry no endpoint ACL.
 * ``null-session-pipe`` - a network-exposed interface over ``ncacn_np`` on a pipe
-  known to be anonymously reachable, where the interface does not require
-  authentication (no ``RPC_IF_ALLOW_SECURE_ONLY``).
+  treated as anonymously reachable (declared by the input, or by the selected
+  null-session profile), where the interface is not ``RPC_IF_ALLOW_SECURE_ONLY``.
+  A secure-only interface on such a pipe is not flagged, but its cell says that
+  the flag does not block an anonymous NULL-session bind (Microsoft Learn,
+  "Interface Registration Flags").
 * ``unauthenticated-network`` - any network-exposed interface that does not
-  require authentication.
+  require authentication. A registered security callback or interface security
+  descriptor is listed in the cell's ``mitigations`` and reasons; the flag stays,
+  because presence is not strength.
 * ``local-only-contradiction`` - an interface that is network-exposed although
   the same process marks another interface ``RPC_IF_ALLOW_LOCAL_ONLY``: the
   server author demonstrably knew to keep surfaces local, yet left this one open
@@ -38,7 +43,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable, List, Optional, Tuple
 
-from .coerce import bounded_text, require_mapping
+from .coerce import as_present, bounded_text, fold_text, require_mapping
 from .interfaces import parse_interfaces
 from .model import (
     DEFAULT_LIMITS,
@@ -52,22 +57,44 @@ from .model import (
     ProtseqFamily,
     Reachability,
 )
-from .protseq import parse_protseqs
+from .protseq import (
+    DEFAULT_NULL_SESSION_PROFILE,
+    NULL_SESSION_PROFILES,
+    interface_tables,
+    normalize_null_session_profile,
+    parse_protseqs,
+)
 
-__all__ = ["build_matrix"]
+__all__ = ["MITIGATIONS", "build_matrix"]
+
+#: Mitigation tokens a cell may list (presence only, never judged).
+MITIGATION_CALLBACK = "security-callback"
+MITIGATION_INTERFACE_SD = "interface-security-descriptor"
+MITIGATION_ENDPOINT_SD = "endpoint-security-descriptor"
+MITIGATIONS: Tuple[str, ...] = (MITIGATION_CALLBACK, MITIGATION_INTERFACE_SD, MITIGATION_ENDPOINT_SD)
+
+
+def _null_session_basis(protseq: Protseq) -> str:
+    if protseq.null_session_basis == "declared":
+        return "declared by the input"
+    return f"null-session profile: {protseq.null_session_basis or 'legacy'}"
 
 
 def _cell(protseq: Protseq, iface: Interface, local_only_intent: bool) -> Cell:
-    """Compute the exposure and flags of one interface over one transport."""
+    """Compute the exposure, flags, reasons and mitigations of one interface over one transport."""
     flags: List[Flag] = []
     reasons: List[str] = []
+    mitigations: List[str] = []
 
     if protseq.reachability is Reachability.LOCAL:
         reasons.append("local transport (ncalrpc): reachable only from the same host")
         return Cell(protseq.index, iface.index, Exposure.LOCAL_ONLY, (), tuple(reasons))
 
     if protseq.reachability is Reachability.UNKNOWN:
-        reasons.append("unrecognized protocol sequence: reachability not determined")
+        if protseq.raw or protseq.binds_all:
+            reasons.append("unrecognized protocol sequence: reachability not determined")
+        else:
+            reasons.append("protocol sequence not recovered (empty argument): reachability undecided")
         return Cell(protseq.index, iface.index, Exposure.UNKNOWN, (), tuple(reasons))
 
     # A network-capable transport from here on.
@@ -76,25 +103,49 @@ def _cell(protseq: Protseq, iface: Interface, local_only_intent: bool) -> Cell:
         return Cell(protseq.index, iface.index, Exposure.LOCAL_ENFORCED, (), tuple(reasons))
 
     reasons.append(f"network transport ({protseq.family.value}) reaches this interface from off the host")
+    if protseq.binds_all and protseq.interface_scoped:
+        reasons.append("IDL-declared protseq set not supplied; modeled as bind-all")
 
     if protseq.family in (ProtseqFamily.NCACN_IP_TCP, ProtseqFamily.ALL):
         flags.append(Flag.RAW_TCP_NO_ENDPOINT_ACL)
         reasons.append("raw TCP endpoints carry no endpoint ACL")
 
-    if protseq.family is ProtseqFamily.NCACN_NP and protseq.null_session and not iface.secure_only:
-        flags.append(Flag.NULL_SESSION_PIPE)
+    if protseq.family is ProtseqFamily.NCACN_NP and protseq.null_session:
         pipe = protseq.endpoint or "(named pipe)"
-        reasons.append(f"named pipe {pipe} is anonymously reachable and the interface is not secure-only")
+        basis = _null_session_basis(protseq)
+        if not iface.secure_only:
+            flags.append(Flag.NULL_SESSION_PIPE)
+            reasons.append(f"named pipe {pipe} is anonymously reachable ({basis}) and the interface is not "
+                           f"secure-only")
+        else:
+            reasons.append(f"named pipe {pipe} is anonymously reachable ({basis}); RPC_IF_ALLOW_SECURE_ONLY "
+                           f"only requires an authentication level above NONE, which an anonymous NULL-session "
+                           f"bind can satisfy, so it does not block anonymous reach")
+    if protseq.family is ProtseqFamily.NCACN_NP and protseq.security_descriptor:
+        mitigations.append(MITIGATION_ENDPOINT_SD)
+        reasons.append("an endpoint security descriptor is present on this pipe (not evaluated)")
 
     if not iface.secure_only:
         flags.append(Flag.UNAUTHENTICATED_NETWORK)
         reasons.append("interface does not require authentication (no RPC_IF_ALLOW_SECURE_ONLY)")
+    if iface.security_callback:
+        mitigations.append(MITIGATION_CALLBACK)
+        if "allow_callbacks_with_no_auth" in iface.flags:
+            reasons.append("a security callback is registered, but RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH lets "
+                           "unauthenticated calls reach it (callback logic not evaluated)")
+        else:
+            reasons.append("a security callback is registered; without RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH the "
+                           "runtime filters unauthenticated calls before it (callback logic not evaluated)")
+    if iface.security_descriptor:
+        mitigations.append(MITIGATION_INTERFACE_SD)
+        reasons.append("an interface security descriptor is registered (not evaluated)")
 
     if local_only_intent:
         flags.append(Flag.LOCAL_ONLY_CONTRADICTION)
         reasons.append("another interface in this process is marked local-only, but this one is network-exposed")
 
-    return Cell(protseq.index, iface.index, Exposure.NETWORK_EXPOSED, tuple(flags), tuple(reasons))
+    return Cell(protseq.index, iface.index, Exposure.NETWORK_EXPOSED, tuple(flags), tuple(reasons),
+                tuple(mitigations))
 
 
 # Deliberate upper bounds on the compact-JSON byte cost of the fixed parts of
@@ -106,11 +157,11 @@ def _cell(protseq: Protseq, iface: Interface, local_only_intent: bool) -> Cell:
 # push the output past the budget. The result is at or under the budget, except
 # when even one transport and one interface exceed it; that case is recorded in
 # the warnings.
-_CELL_FIXED_BYTES = 768          # keys, indices, exposure, flags and fixed reason text of one cell dict
+_CELL_FIXED_BYTES = 1792         # keys, indices, exposure, flags, mitigations and fixed reason text of one cell dict
 _CELL_DUPLICATION = 2            # a flagged cell is emitted a second time inside flagged_cells
-_PROTSEQ_FIXED_BYTES = 256       # fixed keys and scalars of one protseqs[] entry
-_INTERFACE_FIXED_BYTES = 272     # fixed keys of one interfaces[] entry, plus its network_exposed id
-_REPORT_FIXED_BYTES = 8192       # counts, flag and exposure maps, summary flags, warnings
+_PROTSEQ_FIXED_BYTES = 512       # fixed keys and scalars of one protseqs[] entry
+_INTERFACE_FIXED_BYTES = 448     # fixed keys of one interfaces[] entry, plus its network_exposed id
+_REPORT_FIXED_BYTES = 12288      # counts, flag and exposure maps, summary flags, warnings
 _FLAG_SEPARATOR_BYTES = 2        # the ", " between two rendered flag tokens in a list
 
 
@@ -126,13 +177,14 @@ def _json_len(text: str) -> int:
 
 
 def _protseq_cost(protseq: Protseq) -> int:
-    return _PROTSEQ_FIXED_BYTES + _json_len(protseq.api) + _json_len(protseq.raw) + _json_len(protseq.endpoint)
+    return (_PROTSEQ_FIXED_BYTES + _json_len(protseq.api) + _json_len(protseq.raw) + _json_len(protseq.endpoint)
+            + _json_len(protseq.address))
 
 
 def _interface_cost(iface: Interface) -> int:
     flags = sum(_json_len(token) + _FLAG_SEPARATOR_BYTES for token in iface.flags)
     return (_INTERFACE_FIXED_BYTES + _json_len(iface.uuid) + _json_len(iface.name)
-            + _json_len(iface.label) + flags)
+            + _json_len(iface.label) + _json_len(iface.address) + flags)
 
 
 def _cell_cost(endpoint_len: int, label_len: int) -> int:
@@ -209,29 +261,58 @@ def _clamp_grid(module: str, protseqs: Tuple[Protseq, ...], interfaces: Tuple[In
     return kept_ps, interfaces[:keep_if], warnings, truncated
 
 
+def _resolve_profile(data: Any, requested: Optional[str]) -> "Tuple[str, List[str]]":
+    """The null-session profile: the input's own field, else ``requested``, else ``legacy``."""
+    warnings: List[str] = []
+    for source, raw in (("the input's null_session_profile", data.get("null_session_profile")),
+                        ("the requested null-session profile", requested)):
+        if raw is None or raw == "":
+            continue
+        profile = normalize_null_session_profile(raw)
+        if profile:
+            return profile, warnings
+        shown = fold_text(raw)[:_WARN_PROFILE_CHARS]
+        warnings.append(f"{source} '{shown}' is not one of {', '.join(NULL_SESSION_PROFILES)}; it was ignored")
+    return DEFAULT_NULL_SESSION_PROFILE, warnings
+
+
+#: How many characters of an unknown profile name a warning echoes.
+_WARN_PROFILE_CHARS = 32
+
+
 def build_matrix(analysis: Any, *, limits: Limits = DEFAULT_LIMITS,
-                 should_cancel: Optional[Callable[[], None]] = None) -> MatrixReport:
+                 should_cancel: Optional[Callable[[], None]] = None,
+                 progress: Optional[Callable[[int, int], None]] = None,
+                 null_session_profile: Optional[str] = None) -> MatrixReport:
     """Build the transport-to-interface exposure matrix for one server module.
 
     ``analysis`` is the structured Binary Ninja data: a mapping with an optional
-    ``module``/``name``, a ``use_protseq_calls`` list (the recovered
-    ``RpcServerUseProtseq*`` call sites with their string arguments), and an
-    ``interfaces`` inventory (UUID, name and ``RPC_IF_*`` flags). Malformed input
-    raises :class:`.errors.ParseError`; oversized input is truncated and recorded
+    ``module``/``name``/``binary``, a ``use_protseq_calls`` list (the recovered
+    ``RpcServerUseProtseq*`` call sites with their string arguments), an
+    ``interfaces`` inventory (UUID, name, ``RPC_IF_*`` flags and the optional
+    facts :mod:`.interfaces` documents), and optional ``null_session_profile``
+    and ``auth_info_registered`` fields. Malformed input raises
+    :class:`.errors.ParseError`; oversized input is truncated and recorded
     (``truncated`` and "at least N" warnings), never dropped silently.
 
     ``should_cancel`` is an optional callback polled once per transport while the
-    grid is built; a long-running UI call passes one that raises to abort. The
-    core never raises from it itself, so omitting it keeps the build pure.
+    grid is built; a long-running UI call passes one that raises to abort.
+    ``progress`` is an optional callback called as ``progress(done, total)`` per
+    transport. ``null_session_profile`` selects the profile (see
+    :data:`.protseq.NULL_SESSION_PROFILES`) when the input names none. The core
+    never raises from the callbacks itself, so omitting them keeps the build pure.
     """
     data = require_mapping(analysis, "analysis")
     module = bounded_text(data.get("module") or data.get("name") or data.get("binary"),
                           limits.max_name_len, "analysis")
+    profile, profile_warnings = _resolve_profile(data, null_session_profile)
 
-    protseqs, ps_warnings, ps_trunc, ps_seen = parse_protseqs(data.get("use_protseq_calls"), limits)
     interfaces_all, if_warnings, if_trunc, if_seen = parse_interfaces(data.get("interfaces"), limits)
+    protseqs, ps_warnings, ps_trunc, ps_seen = parse_protseqs(
+        data.get("use_protseq_calls"), limits, null_session_profile=profile,
+        tables=interface_tables(interfaces_all))
 
-    warnings: List[str] = list(ps_warnings) + list(if_warnings)
+    warnings: List[str] = list(ps_warnings) + list(if_warnings) + profile_warnings
 
     # The process's local-only INTENT is a property of the whole interface
     # inventory and is decided before any grid clamp: an interface the caller
@@ -244,9 +325,12 @@ def build_matrix(analysis: Any, *, limits: Limits = DEFAULT_LIMITS,
     warnings.extend(clamp_warnings)
 
     cells: List[Cell] = []
-    for protseq in grid_protseqs:
+    total = len(grid_protseqs)
+    for position, protseq in enumerate(grid_protseqs):
         if should_cancel is not None:
             should_cancel()
+        if progress is not None:
+            progress(position + 1, total)
         for iface in interfaces:
             cells.append(_cell(protseq, iface, local_only_intent))
 
@@ -264,6 +348,8 @@ def build_matrix(analysis: Any, *, limits: Limits = DEFAULT_LIMITS,
         truncated=ps_trunc or if_trunc or cell_trunc,
         protseqs_seen=ps_seen,
         interfaces_seen=if_seen,
+        null_session_profile=profile,
+        auth_info_registered=as_present(data.get("auth_info_registered")),
     )
 
 

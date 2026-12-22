@@ -31,7 +31,8 @@ from typing import Any, Mapping, Optional, Sequence
 
 from .errors import ParseError
 
-__all__ = ["as_bool", "as_sequence", "bounded_text", "fold_text", "opt_int", "require_mapping"]
+__all__ = ["address_text", "as_bool", "as_present", "as_sequence", "bounded_text", "fold_text", "opt_int",
+           "require_mapping"]
 
 #: Default text bound for the total folders (matches ``Limits.max_name_len``).
 DEFAULT_MAX_LEN = 4096
@@ -193,3 +194,41 @@ def as_bool(value: Any) -> bool:
     if isinstance(value, (int, float)):
         return bool(value)
     return False
+
+
+#: Strings that say "absent" for a presence field (``security_callback`` etc.).
+_ABSENT_WORDS = ("", "0", "false", "no", "n", "off", "none", "null", "0x0")
+
+
+def as_present(value: Any) -> bool:
+    """Whether a presence field holds something: ``True``, a name, an address or SDDL text.
+
+    ``None``, ``False``, ``0``, an empty container and the strings in
+    ``_ABSENT_WORDS`` mean "absent"; any other scalar means "present". Never
+    converts an integer to text, so a huge integer cannot raise.
+    """
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() not in _ABSENT_WORDS
+    if isinstance(value, _EMPTY_TYPES):
+        return bool(value)
+    return False
+
+
+def address_text(value: Any, max_len: int, where: Optional[str] = None) -> str:
+    """An optional code address as display text: an integer becomes ``0x...`` hex.
+
+    A string is kept as given (bounded like :func:`bounded_text`); an integer
+    whose magnitude needs more than ``max_len`` digits raises
+    :class:`.errors.ParseError`; anything else is treated as absent.
+    """
+    if isinstance(value, bool) or value is None:
+        return ""
+    if isinstance(value, int):
+        if not _int_within(value, max_len):
+            raise ParseError(f"integer value has more than {max_len} digits", where=where)
+        return f"-0x{-value:x}" if value < 0 else f"0x{value:x}"
+    return bounded_text(value, max_len, where)

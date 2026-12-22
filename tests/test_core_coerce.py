@@ -12,7 +12,9 @@ from __future__ import annotations
 import pytest
 
 from rpc_transport_reachability.core.coerce import (
+    address_text,
     as_bool,
+    as_present,
     as_sequence,
     bounded_text,
     fold_text,
@@ -152,3 +154,30 @@ def test_as_bool():
     assert as_bool(2.5) is True
     assert as_bool(None) is False
     assert as_bool(["x"]) is False
+
+
+@pytest.mark.parametrize("value, present", [
+    (None, False), (False, False), (True, True), (0, False), (1, True), (0.0, False), (2.5, True),
+    ("", False), ("  ", False), ("0", False), ("false", False), ("No", False), ("none", False), ("NULL", False),
+    ("0x0", False), ("SecurityCallback", True), ("0x18001000", True), ("D:(A;;GA;;;WD)", True),
+    ([], False), ({}, False), (["x"], True), ({"k": 1}, True), (object(), False),
+])
+def test_as_present(value, present):
+    assert as_present(value) is present
+
+
+def test_as_present_never_renders_a_huge_integer():
+    assert as_present(BIG_INT) is True and as_present(-BIG_INT) is True
+
+
+def test_address_text():
+    assert address_text(None, 64) == ""
+    assert address_text(True, 64) == ""
+    assert address_text(0x180012A4C, 64) == "0x180012a4c"
+    assert address_text(-16, 64) == "-0x10"
+    assert address_text("sub_180012a4c", 64) == "sub_180012a4c"
+    assert address_text({"a": 1}, 64) == ""
+    with pytest.raises(ParseError):
+        address_text(BIG_INT, 4096)
+    with pytest.raises(ParseError):
+        address_text("A" * 100, 64)

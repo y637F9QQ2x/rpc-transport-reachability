@@ -121,6 +121,8 @@ class Limits:
     max_name_len: int = 4096
     max_cells: int = 200000
     max_output_bytes: int = 128 * 1024 * 1024
+    #: Entries an interface's IDL endpoint table (``endpoints``) may list.
+    max_endpoints_per_interface: int = 64
 
 
 DEFAULT_LIMITS = Limits()
@@ -140,6 +142,25 @@ class Protseq:
     null_session: bool = False
     binds_all: bool = False
     interface_scoped: bool = False
+    #: The input call site this row came from (an ``RpcServerUseAllProtseqsIf``
+    #: call expanded over its interface's endpoint table yields several rows
+    #: sharing one ``call_index``); ``-1`` means "same as ``index``".
+    call_index: int = -1
+    #: The call site's address as the caller gave it (``""`` when not supplied).
+    address: str = ""
+    #: Whether the call passed an endpoint security descriptor (presence only).
+    security_descriptor: bool = False
+    #: Why ``null_session`` holds: ``"declared"`` (the input's own
+    #: ``null_session`` field) or the null-session profile name; ``""`` when false.
+    null_session_basis: str = ""
+    #: Whether the protocol sequence or endpoint came from the interface's IDL
+    #: endpoint table rather than the call's own arguments.
+    from_interface_table: bool = False
+
+    @property
+    def source_call(self) -> int:
+        """The index of the input call site this row was built from."""
+        return self.index if self.call_index < 0 else self.call_index
 
     @property
     def network_capable(self) -> bool:
@@ -157,6 +178,15 @@ class Interface:
     flags: Tuple[str, ...]
     allow_local_only: bool
     secure_only: bool
+    #: Whether a security callback is registered (presence only; never judged).
+    security_callback: bool = False
+    #: Whether an interface security descriptor is registered (presence only).
+    security_descriptor: bool = False
+    #: The registration's address as the caller gave it (``""`` when not supplied).
+    address: str = ""
+    #: The IDL ``[endpoint(...)]`` table as ``(protseq, endpoint)`` pairs (empty
+    #: when the caller supplied none).
+    endpoints: Tuple[Tuple[str, str], ...] = ()
 
     @property
     def label(self) -> str:
@@ -173,6 +203,10 @@ class Cell:
     exposure: Exposure
     flags: Tuple[Flag, ...] = ()
     reasons: Tuple[str, ...] = ()
+    #: Mitigating facts present in the input (a security callback, an interface
+    #: or endpoint security descriptor). They never remove a flag: their
+    #: presence is recorded, their strength is not evaluated.
+    mitigations: Tuple[str, ...] = ()
 
     @property
     def is_flagged(self) -> bool:
@@ -192,6 +226,11 @@ class MatrixReport:
     truncated: bool = False
     protseqs_seen: int = 0
     interfaces_seen: int = 0
+    #: The null-session profile used for pipes without an explicit ``null_session``.
+    null_session_profile: str = "legacy"
+    #: Whether the input says the module registers server authentication info
+    #: (``RpcServerRegisterAuthInfo``); recorded, not a mitigation by itself.
+    auth_info_registered: bool = False
 
     @property
     def flagged_cells(self) -> Tuple[Cell, ...]:

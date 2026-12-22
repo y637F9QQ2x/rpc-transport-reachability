@@ -227,3 +227,135 @@ def test_binds_all_summary_survives_a_protseq_clamp():
     }, limits=Limits(max_cells=1))
     assert len(report.protseqs) == 1 and report.truncated
     assert Flag.BINDS_ALL_PROTSEQS in report.summary_flags
+
+
+NP_LSARPC = {"api": "RpcServerUseProtseqEp", "protseq": "ncacn_np", "endpoint": "\\pipe\\lsarpc"}
+
+
+def test_use_all_protseqs_if_with_a_pipe_only_table_is_not_raw_tcp():
+    # Regression: RpcServerUseAllProtseqsIf binds only the interface's IDL
+    # endpoints, but was modeled as bind-all and flagged raw TCP.
+    report = build_matrix({
+        "use_protseq_calls": [{"api": "RpcServerUseAllProtseqsIf", "interface": "u"}],
+        "interfaces": [{"uuid": "u", "name": "A", "endpoints": [{"protseq": "ncacn_np", "endpoint": "\\pipe\\x"}]}],
+    })
+    (cell,) = report.cells
+    assert cell.exposure is Exposure.NETWORK_EXPOSED
+    assert Flag.RAW_TCP_NO_ENDPOINT_ACL not in cell.flags and Flag.UNAUTHENTICATED_NETWORK in cell.flags
+    assert Flag.BINDS_ALL_PROTSEQS not in report.summary_flags
+    assert report.protseqs[0].family.value == "ncacn_np"
+
+
+def test_use_all_protseqs_if_without_a_table_says_so():
+    report = build_matrix({"use_protseq_calls": [{"api": "RpcServerUseAllProtseqsIf"}],
+                           "interfaces": [{"uuid": "u"}]})
+    (cell,) = report.cells
+    assert Flag.RAW_TCP_NO_ENDPOINT_ACL in cell.flags and Flag.BINDS_ALL_PROTSEQS in report.summary_flags
+    assert "IDL-declared protseq set not supplied; modeled as bind-all" in cell.reasons
+    plain = build_matrix({"use_protseq_calls": [{"api": "RpcServerUseAllProtseqs"}], "interfaces": [{"uuid": "u"}]})
+    assert not any("IDL-declared" in reason for reason in plain.cells[0].reasons)
+
+
+def test_secure_only_on_a_null_session_pipe_is_explained_not_hidden():
+    # RPC_IF_ALLOW_SECURE_ONLY lets clients through on the NULL session
+    # (Microsoft Learn), so the cell must not imply it blocks anonymous reach.
+    report = build_matrix({"use_protseq_calls": [NP_LSARPC],
+                           "interfaces": [{"uuid": "u", "flags": ["RPC_IF_ALLOW_SECURE_ONLY"]}]})
+    (cell,) = report.cells
+    assert Flag.NULL_SESSION_PIPE not in cell.flags
+    (reason,) = [r for r in cell.reasons if "anonymously reachable" in r]
+    assert "does not block anonymous reach" in reason and "null-session profile: legacy" in reason
+
+
+def test_null_session_reason_names_its_basis():
+    flagged = build_matrix({"use_protseq_calls": [NP_LSARPC], "interfaces": [{"uuid": "u"}]}).cells[0]
+    assert any("(null-session profile: legacy) and the interface is not secure-only" in r for r in flagged.reasons)
+    declared = build_matrix({"use_protseq_calls": [dict(NP_LSARPC, endpoint="\\pipe\\mine", null_session=True)],
+                             "interfaces": [{"uuid": "u"}]}).cells[0]
+    assert Flag.NULL_SESSION_PIPE in declared.flags
+    assert any("(declared by the input)" in r for r in declared.reasons)
+
+
+def test_null_session_profile_resolution():
+    analysis = {"use_protseq_calls": [dict(NP_LSARPC, endpoint="\\pipe\\spoolss")], "interfaces": [{"uuid": "u"}]}
+    legacy = build_matrix(analysis)
+    assert legacy.null_session_profile == "legacy" and Flag.NULL_SESSION_PIPE in legacy.cells[0].flags
+    none = build_matrix(analysis, null_session_profile="none")
+    assert none.null_session_profile == "none" and Flag.NULL_SESSION_PIPE not in none.cells[0].flags
+    dc = build_matrix(analysis, null_session_profile="domain-controller")
+    assert Flag.NULL_SESSION_PIPE not in dc.cells[0].flags
+    # The input's own field wins over the requested profile.
+    own = build_matrix(dict(analysis, null_session_profile="legacy"), null_session_profile="none")
+    assert own.null_session_profile == "legacy" and Flag.NULL_SESSION_PIPE in own.cells[0].flags
+    assert own.warnings == ()
+
+
+def test_unknown_null_session_profiles_are_warned_and_ignored():
+    analysis = {"use_protseq_calls": [NP_LSARPC], "interfaces": [{"uuid": "u"}], "null_session_profile": "strict"}
+    report = build_matrix(analysis, null_session_profile="none")
+    assert report.null_session_profile == "none"
+    assert any("the input's null_session_profile 'strict'" in w for w in report.warnings)
+    both = build_matrix(analysis, null_session_profile="x" * 500)
+    assert both.null_session_profile == "legacy" and len(both.warnings) == 2
+    assert all(len(w) < 200 for w in both.warnings)
+
+
+def test_security_callback_is_a_mitigation_not_a_suppression():
+    report = build_matrix({
+        "use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_ip_tcp"}],
+        "interfaces": [{"uuid": "a", "security_callback": "Callback"},
+                       {"uuid": "b", "security_callback": True, "flags": ["RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH"]},
+                       {"uuid": "c", "security_descriptor": "D:(A;;GA;;;BA)"},
+                       {"uuid": "d"}],
+    })
+    filtered, open_callback, with_sd, bare = report.cells
+    for cell in (filtered, open_callback, with_sd, bare):
+        assert Flag.UNAUTHENTICATED_NETWORK in cell.flags
+    assert filtered.mitigations == ("security-callback",)
+    assert any("filters unauthenticated calls before it" in r for r in filtered.reasons)
+    assert open_callback.mitigations == ("security-callback",)
+    assert any("lets unauthenticated calls reach it" in r for r in open_callback.reasons)
+    assert with_sd.mitigations == ("interface-security-descriptor",)
+    assert bare.mitigations == ()
+
+
+def test_endpoint_security_descriptor_qualifies_but_keeps_the_null_session_flag():
+    report = build_matrix({"use_protseq_calls": [dict(NP_LSARPC, security_descriptor=True),
+                                                 {"api": "RpcServerUseProtseqEp", "protseq": "ncacn_ip_tcp",
+                                                  "security_descriptor": True}],
+                           "interfaces": [{"uuid": "u"}]})
+    pipe, tcp = report.cells
+    assert Flag.NULL_SESSION_PIPE in pipe.flags and pipe.mitigations == ("endpoint-security-descriptor",)
+    assert any("endpoint security descriptor is present" in r for r in pipe.reasons)
+    assert tcp.mitigations == ()  # the descriptor applies to ncacn_np and ncalrpc only
+
+
+def test_unknown_cells_tell_empty_from_unrecognized():
+    report = build_matrix({"use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": ""},
+                                                 {"api": "RpcServerUseProtseqEp", "protseq": "mystery"},
+                                                 {"api": "RpcServerUseAllProtseqs", "reachability": "unknown"}],
+                           "interfaces": [{"uuid": "u"}]})
+    empty, unrecognized, declared = report.cells
+    assert all(cell.exposure is Exposure.UNKNOWN for cell in report.cells)
+    assert empty.reasons == ("protocol sequence not recovered (empty argument): reachability undecided",)
+    assert unrecognized.reasons == ("unrecognized protocol sequence: reachability not determined",)
+    assert declared.reasons == unrecognized.reasons
+    assert any("reachability undecided" in w for w in report.warnings)
+
+
+def test_auth_info_registered_is_recorded():
+    assert build_matrix({"auth_info_registered": True}).auth_info_registered
+    assert not build_matrix({}).auth_info_registered
+
+
+def test_progress_is_reported_per_transport():
+    seen = []
+    build_matrix({"use_protseq_calls": [NP_LSARPC] * 3, "interfaces": [{"uuid": "u"}]},
+                 progress=lambda done, total: seen.append((done, total)))
+    assert seen == [(1, 3), (2, 3), (3, 3)]
+
+
+def test_matrix_docstring_names_no_unpublished_workflow():
+    from rpc_transport_reachability.core import matrix, protseq
+
+    assert "research workflow" not in matrix.__doc__ and "research workflow" not in protseq.__doc__

@@ -240,3 +240,74 @@ def test_unreadable_file_inside_the_task_is_reported(tmp_path):
     binaryninja.queue_response("open", str(tmp_path / "missing.json"))
     assert plugin.cmd_analyze_file(binaryninja.BinaryView()) is None
     assert any(level == "error" and "could not read" in text for level, text, _log in binaryninja.LOG)
+
+
+def test_malformed_metadata_is_reported_as_an_error():
+    # Regression: invalid JSON under the key was reported as "no analysis data".
+    binaryninja.UI_ENABLED = True
+    bv = binaryninja.BinaryView()
+    bv.store_metadata(plugin.adapter.METADATA_KEY, "{not json")
+    assert plugin.cmd_analyze_metadata(bv) is None
+    assert any(level == "error" and "is not valid JSON" in text for level, text, _log in binaryninja.LOG)
+    (message,) = binaryninja.MESSAGES
+    assert "is not valid JSON" in message[1] and message[3] == binaryninja.MessageBoxIcon.ErrorIcon
+    assert not any("stores no analysis data" in text for _level, text, _log in binaryninja.LOG)
+
+
+def test_null_session_profile_setting_is_registered_and_read(tmp_path):
+    plugin.register()
+    schema = binaryninja.Settings.schema["rpc_transport_reachability.nullSessionProfile"]
+    assert schema["default"] == "legacy" and schema["enum"] == ["legacy", "domain-controller", "none"]
+    assert len(schema["enumDescriptions"]) == 3 and binaryninja.Settings.rejected == []
+    assert plugin.Options.from_settings().null_session_profile == "legacy"
+    binaryninja.Settings().set_string("rpc_transport_reachability.nullSessionProfile", "none")
+    assert plugin.Options.from_settings().null_session_profile == "none"
+    pipe = {"use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_np", "endpoint": "\\pipe\\samr"}],
+            "interfaces": [{"uuid": "u"}]}
+    binaryninja.queue_response("open", _write(tmp_path, pipe))
+    result = plugin.cmd_analyze_file(binaryninja.BinaryView())
+    assert result["null_session_profile"] == "none" and result["flag_counts"]["null-session-pipe"] == 0
+
+
+def test_null_session_profile_setting_falls_back_to_the_default():
+    plugin.register()
+    binaryninja.Settings.values["rpc_transport_reachability.nullSessionProfile"] = "bogus"
+    assert plugin.Options.from_settings().null_session_profile == "legacy"
+    binaryninja.Settings.fail_reads = True
+    assert plugin.Options.from_settings().null_session_profile == "legacy"
+
+
+def test_null_session_profile_default_without_registration():
+    assert plugin.Options.from_settings().null_session_profile == "legacy"
+
+
+def test_progress_names_the_transport_and_the_cell():
+    bv = binaryninja.BinaryView()
+    analysis = dict(ANALYSIS, use_protseq_calls=ANALYSIS["use_protseq_calls"] * 2)
+    task = plugin._MatrixTask(bv, analysis, plugin.Options())
+    task.start()
+    history = task.progress_history
+    assert "RPC Transport Reachability: crossing transport 1 of 2" in history
+    assert "RPC Transport Reachability: crossing transport 2 of 2" in history
+    assert "RPC Transport Reachability: rendering cell 0 of 4" in history
+
+
+def test_report_window_rows_are_capped_with_a_warning(tmp_path, monkeypatch):
+    monkeypatch.setattr(plugin, "UI_MAX_ROWS", 2)
+    binaryninja.UI_ENABLED = True
+    many = {"use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_ip_tcp", "endpoint": "e"}],
+            "interfaces": [{"uuid": f"u{i}"} for i in range(5)]}
+    bv = binaryninja.BinaryView()
+    binaryninja.queue_response("open", _write(tmp_path, many))
+    result = plugin.cmd_analyze_file(bv)
+    assert result["cells_analyzed"] == 5 and len(result["cells"]) == 5  # the dict is never capped
+    (_title, markdown, plaintext), = bv.reports
+    assert "at least 3 more cell(s) not shown" in markdown and "at least 3 more cell(s) not shown" in plaintext
+    assert any("at least 3 more cell(s) not shown" in text for text in _warns())
+
+
+def test_report_window_without_a_cut_logs_no_row_warning(tmp_path):
+    binaryninja.UI_ENABLED = True
+    binaryninja.queue_response("open", _write(tmp_path, ANALYSIS))
+    plugin.cmd_analyze_file(binaryninja.BinaryView())
+    assert not any("not shown" in text for text in _warns())

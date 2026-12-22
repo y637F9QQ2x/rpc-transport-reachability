@@ -184,3 +184,47 @@ def test_flag_items_honor_the_caller_name_length():
 def test_or_expression_respects_the_flag_cap():
     with pytest.raises(LimitError):
         parse_interface({"uuid": "u", "flags": " | ".join(f"F{i}" for i in range(10))}, 0, 4096, 4)
+
+
+def test_presence_fields_and_address_are_parsed():
+    iface = parse_interface({"uuid": "u", "security_callback": "EfsRpcSecurityCallback",
+                             "security_descriptor": "D:(A;;GA;;;BA)", "address": 0x1800}, 0, 4096, 256)
+    assert iface.security_callback and iface.security_descriptor and iface.address == "0x1800"
+    plain = parse_interface({"uuid": "u"}, 0, 4096, 256)
+    assert not plain.security_callback and not plain.security_descriptor and plain.address == ""
+    assert plain.endpoints == ()
+    off = parse_interface({"uuid": "u", "security_callback": False, "security_descriptor": "none"}, 0, 4096, 256)
+    assert not off.security_callback and not off.security_descriptor
+
+
+def test_endpoint_table_objects_and_idl_strings():
+    iface = parse_interface({"uuid": "u", "endpoints": [
+        {"protseq": "ncacn_np", "endpoint": "\\pipe\\efsrpc"},
+        {"protocol_sequence": "ncalrpc", "ep": "efslrpc"},
+        "ncacn_ip_tcp:[49700]",
+        "ncacn_http: 593 ",
+        "ncadg_ip_udp",
+    ]}, 0, 4096, 256)
+    assert iface.endpoints == (("ncacn_np", "\\pipe\\efsrpc"), ("ncalrpc", "efslrpc"), ("ncacn_ip_tcp", "49700"),
+                               ("ncacn_http", "593"), ("ncadg_ip_udp", ""))
+
+
+def test_endpoint_table_is_capped_and_validated():
+    with pytest.raises(LimitError):
+        parse_interface({"uuid": "u", "endpoints": ["ncalrpc:x"] * 5}, 0, 4096, 256, 4)
+    with pytest.raises(ParseError):
+        parse_interface({"uuid": "u", "endpoints": [42]}, 0, 4096, 256)
+    with pytest.raises(ParseError):
+        parse_interface({"uuid": "u", "endpoints": "ncalrpc:x"}, 0, 4096, 256)
+    with pytest.raises(ParseError):
+        parse_interface({"uuid": "u", "endpoints": [{"protseq": "ncacn_np", "endpoint": "A" * 100}]}, 0, 64, 256)
+    with pytest.raises(LimitError):
+        parse_interfaces([{"uuid": "u", "endpoints": ["ncalrpc:x"] * 3}], Limits(max_endpoints_per_interface=2))
+
+
+def test_interfaces_docstring_no_longer_claims_secure_only_blocks_null_sessions():
+    from rpc_transport_reachability.core import interfaces
+
+    text = interfaces.__doc__
+    assert "blocks the anonymous" not in text
+    assert "NULL session" in text and "RPC_SERVER_INTERFACE.Flags" in text

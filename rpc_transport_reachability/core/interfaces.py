@@ -7,13 +7,26 @@ those flags decide transport exposure:
 * ``RPC_IF_ALLOW_LOCAL_ONLY`` (0x20) tells the runtime to reject calls that did
   not arrive over a local transport, so the interface stays local even when the
   process also binds a network protocol sequence.
-* ``RPC_IF_ALLOW_SECURE_ONLY`` (0x08) tells the runtime to reject unauthenticated
-  calls, which blocks the anonymous (null-session) reach of a named pipe.
+* ``RPC_IF_ALLOW_SECURE_ONLY`` (0x08) limits connections to clients that use an
+  authentication level higher than ``RPC_C_AUTHN_LEVEL_NONE``. Microsoft Learn
+  ("Interface Registration Flags") states that specifying it still "allows
+  clients to come through on the NULL session": an anonymous NTLM bind satisfies
+  it, so it does NOT by itself block the anonymous reach of a named pipe.
 
 The caller supplies the interface UUID, an optional name, and the flags, either
 as a list of flag names (``"RPC_IF_ALLOW_LOCAL_ONLY"`` or ``"ALLOW_LOCAL_ONLY"``)
-or as an integer bit word. This module folds those to canonical tokens and the
-two booleans the matrix needs. It derives nothing from bytes.
+or as an integer bit word. These are the ``RPC_IF_*`` *registration* flags
+passed to ``RpcServerRegisterIf*``, not the ``RPC_SERVER_INTERFACE.Flags`` field
+of the interface structure (for example ``0x04000000``, where bit ``0x1`` is
+``RPC_INTERFACE_HAS_PIPES``), which uses different bit meanings.
+
+Optional per-interface facts, recorded by presence and never judged: a
+``security_callback`` (``RpcServerRegisterIfEx/2/3``), a ``security_descriptor``
+(``RpcServerRegisterIf3``), an ``address``, and the IDL ``endpoints`` table
+(``[{"protseq": ..., "endpoint": ...}]``, the ``RPC_SERVER_INTERFACE``
+``RpcProtseqEndpoint`` array an ``RpcServerUse*If`` call binds). This module
+folds those to canonical tokens and the values the matrix needs. It derives
+nothing from bytes.
 """
 
 from __future__ import annotations
@@ -22,7 +35,17 @@ import re
 from types import MappingProxyType
 from typing import Any, List, Mapping, Tuple
 
-from .coerce import DEFAULT_MAX_LEN, as_bool, as_sequence, bounded_text, fold_text, opt_int, require_mapping
+from .coerce import (
+    DEFAULT_MAX_LEN,
+    address_text,
+    as_bool,
+    as_present,
+    as_sequence,
+    bounded_text,
+    fold_text,
+    opt_int,
+    require_mapping,
+)
 from .errors import LimitError, ParseError
 from .model import Interface, Limits
 
@@ -144,19 +167,51 @@ def _parse_flags(raw_flags: Any, max_flags: int, max_name_len: int,
     return tuple(tokens), tuple(unrecognized)
 
 
-def parse_interface(entry: Mapping[str, Any], index: int, max_name_len: int, max_flags: int) -> Interface:
+def parse_interface(entry: Mapping[str, Any], index: int, max_name_len: int, max_flags: int,
+                    max_endpoints: int = 64) -> Interface:
     """Interpret one supplied interface inventory entry.
 
     ``entry`` carries ``uuid``, an optional ``name``, and ``flags`` (a list of
     flag names, or an integer bit word). The two flags the matrix needs,
     ``allow_local_only`` and ``allow_secure_only``, may also be given directly as
-    booleans and override whatever the flag list says.
+    booleans and override whatever the flag list says. ``security_callback``,
+    ``security_descriptor``, ``address`` and ``endpoints`` are optional.
     """
-    return _parse_interface_entry(entry, index, max_name_len, max_flags)[0]
+    return _parse_interface_entry(entry, index, max_name_len, max_flags, max_endpoints)[0]
+
+
+def _parse_endpoints(raw: Any, max_endpoints: int, max_name_len: int,
+                     where: str) -> "Tuple[Tuple[str, str], ...]":
+    """The IDL endpoint table as ``(protseq, endpoint)`` pairs.
+
+    Each item is an object (``protseq``/``protocol_sequence`` and
+    ``endpoint``/``ep``) or a ``"protseq:endpoint"`` string (the IDL
+    ``ncacn_np:[\\pipe\\x]`` spelling, brackets optional). More than
+    ``max_endpoints`` items raise :class:`.errors.LimitError`.
+    """
+    items = as_sequence(raw, f"{where}.endpoints")
+    if len(items) > max_endpoints:
+        raise LimitError(f"more than {max_endpoints} interface endpoints", where=where)
+    pairs: List[Tuple[str, str]] = []
+    for position, item in enumerate(items):
+        spot = f"{where}.endpoints[{position}]"
+        if isinstance(item, str):
+            text = bounded_text(item, max_name_len, spot)
+            protseq, _sep, endpoint = text.partition(":")
+            endpoint = endpoint.strip()
+            if endpoint.startswith("[") and endpoint.endswith("]"):
+                endpoint = endpoint[1:-1]
+            pairs.append((protseq.strip(), endpoint.strip()))
+            continue
+        mapping = require_mapping(item, spot)
+        protseq = bounded_text(mapping.get("protseq") or mapping.get("protocol_sequence"), max_name_len, spot)
+        endpoint = bounded_text(mapping.get("endpoint") or mapping.get("ep"), max_name_len, spot)
+        pairs.append((protseq, endpoint))
+    return tuple(pairs)
 
 
 def _parse_interface_entry(entry: Mapping[str, Any], index: int, max_name_len: int,
-                           max_flags: int) -> "Tuple[Interface, Tuple[str, ...]]":
+                           max_flags: int, max_endpoints: int = 64) -> "Tuple[Interface, Tuple[str, ...]]":
     """:func:`parse_interface` plus the entry's unrecognized flag tokens."""
     where = f"interfaces[{index}]"
     uuid = bounded_text(entry.get("uuid") or entry.get("uuid_str") or entry.get("iid"), max_name_len, where)
@@ -177,6 +232,10 @@ def _parse_interface_entry(entry: Mapping[str, Any], index: int, max_name_len: i
         flags=flags,
         allow_local_only=allow_local_only,
         secure_only=secure_only,
+        security_callback=as_present(entry.get("security_callback")),
+        security_descriptor=as_present(entry.get("security_descriptor")),
+        address=address_text(entry.get("address"), max_name_len, where),
+        endpoints=_parse_endpoints(entry.get("endpoints"), max_endpoints, max_name_len, where),
     )
     return iface, unrecognized
 
@@ -206,7 +265,8 @@ def parse_interfaces(raw_interfaces: Any, limits: Limits) -> "Tuple[Tuple[Interf
     for index, entry in enumerate(processed):
         item = require_mapping(entry, f"interfaces[{index}]")
         iface, unrecognized = _parse_interface_entry(item, index, limits.max_name_len,
-                                                     limits.max_flags_per_interface)
+                                                     limits.max_flags_per_interface,
+                                                     limits.max_endpoints_per_interface)
         interfaces.append(iface)
         if unrecognized and not unrecognized_count:
             first_unrecognized = f"interfaces[{index}] '{unrecognized[0][:_WARN_TOKEN_CHARS]}'"

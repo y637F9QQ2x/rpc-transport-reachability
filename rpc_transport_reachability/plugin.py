@@ -25,7 +25,8 @@ import binaryninja
 from . import bn_adapter as adapter
 from .core import build_matrix
 from .core.errors import ParseError
-from .core.report import markdown_report, plaintext_report, report_to_dict
+from .core.protseq import DEFAULT_NULL_SESSION_PROFILE, NULL_SESSION_PROFILES
+from .core.report import markdown_report, plaintext_report, report_to_dict, reported_cell_count
 
 __all__ = ["COMMANDS", "MENU", "SETTINGS", "SETTINGS_GROUP", "AnalysisCancelled", "Options", "register"]
 
@@ -49,14 +50,32 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
         "description": ("List every transport-by-interface cell in the report, including local-only and "
                         "runtime-enforced local cells, not only the network-exposed and flagged ones."),
     }),
+    ("rpc_transport_reachability.nullSessionProfile", {
+        "title": "Null-session profile",
+        "type": "string",
+        "default": DEFAULT_NULL_SESSION_PROFILE,
+        "enum": list(NULL_SESSION_PROFILES),
+        "enumDescriptions": [
+            "Legacy NT-era NullSessionPipes list (17 well-known pipes)",
+            "Domain controller: netlogon, lsarpc and samr",
+            "None: stock Windows 10/11 or member server (empty NullSessionPipes)",
+        ],
+        "description": ("Which named pipes count as anonymously reachable when the input does not say so per "
+                        "call site (null_session) or per module (null_session_profile)."),
+    }),
 )
 _DEFAULTS = {key: properties["default"] for key, properties in SETTINGS}
+
+#: The Markdown and plain-text reports list at most this many rows; the JSON
+#: export always holds the full matrix.
+UI_MAX_ROWS = 5000
 
 
 @dataclass(frozen=True)
 class Options:
     show_report: bool = True
     include_clean: bool = False
+    null_session_profile: str = DEFAULT_NULL_SESSION_PROFILE
 
     @classmethod
     def from_settings(cls) -> "Options":
@@ -69,9 +88,18 @@ class Options:
             except Exception:  # settings backend trouble: fall back to the default
                 return bool(_DEFAULTS[key])
 
+        def read_profile(key: str) -> str:
+            try:
+                settings = binaryninja.Settings()
+                value = settings.get_string(key) if settings.contains(key) else ""
+            except Exception:  # settings backend trouble: fall back to the default
+                value = ""
+            return value if value in NULL_SESSION_PROFILES else str(_DEFAULTS[key])
+
         return cls(
             show_report=read("rpc_transport_reachability.showReport"),
             include_clean=read("rpc_transport_reachability.includeCleanCells"),
+            null_session_profile=read_profile("rpc_transport_reachability.nullSessionProfile"),
         )
 
 
@@ -157,6 +185,9 @@ class _MatrixTask(binaryninja.BackgroundTaskThread):
             analysis = adapter.analysis_from_metadata(self.bv)
             self._raise_if_cancelled()
             if analysis is None:
+                problem = adapter.metadata_problem(self.bv)
+                if problem:
+                    raise ParseError(problem)
                 adapter.show_message(TITLE, f"This view stores no analysis data under {adapter.METADATA_KEY}.",
                                      warning=True)
                 adapter.log("warn", f"no analysis data under {adapter.METADATA_KEY}")
@@ -169,9 +200,12 @@ class _MatrixTask(binaryninja.BackgroundTaskThread):
             if analysis is None and self.from_metadata:
                 return  # already reported by _load
             self.progress = f"{TITLE}: building the transport matrix"
-            report = build_matrix(analysis, should_cancel=self._raise_if_cancelled)
+            report = build_matrix(analysis, should_cancel=self._raise_if_cancelled,
+                                  progress=self._transport_progress,
+                                  null_session_profile=self.options.null_session_profile)
             _log_truncation(report)
-            data = report_to_dict(report, should_cancel=self._raise_if_cancelled)
+            data = report_to_dict(report, should_cancel=self._raise_if_cancelled,
+                                  progress=self._render_progress)
             if self.destination is None:
                 self._present(report)
                 self.result = data
@@ -193,15 +227,28 @@ class _MatrixTask(binaryninja.BackgroundTaskThread):
             adapter.log("error", f"{type(self).__name__} failed:\n{traceback.format_exc()}")
             adapter.show_message(TITLE, "The command failed; the details are in the log.", error=True)
 
+    def _transport_progress(self, done: int, total: int) -> None:
+        self.progress = f"{TITLE}: crossing transport {done} of {total}"
+
+    def _render_progress(self, done: int, total: int) -> None:
+        self.progress = f"{TITLE}: rendering cell {done} of {total}"
+
     def _present(self, report: Any) -> None:
         title = _title_for(self.bv)
         summary = (f"{len(report.flagged_cells)} flagged exposure(s) across {len(report.protseqs)} transport(s) "
                    f"and {len(report.interfaces)} interface(s) of {report.module or 'the module'}")
         adapter.log("info", summary)
         if self.options.show_report:
+            self.progress = f"{TITLE}: rendering the report"
+            include = self.options.include_clean
+            hidden = reported_cell_count(report, include) - UI_MAX_ROWS
+            if hidden > 0:
+                adapter.log("warn", f"the report window lists only the first {UI_MAX_ROWS} cell row(s); at least "
+                                    f"{hidden} more cell(s) not shown; use Export Transport Matrix for the full "
+                                    f"matrix")
             adapter.show_report(self.bv, title,
-                                markdown_report(report, title, include_clean=self.options.include_clean),
-                                plaintext_report(report, title, include_clean=self.options.include_clean))
+                                markdown_report(report, title, include_clean=include, max_rows=UI_MAX_ROWS),
+                                plaintext_report(report, title, include_clean=include, max_rows=UI_MAX_ROWS))
         else:
             adapter.show_message(TITLE, summary + "." + _truncation_note(report))
 

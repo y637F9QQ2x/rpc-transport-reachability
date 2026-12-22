@@ -30,9 +30,14 @@ _ATOMS = [
     # path: a huge int, its negation, a huge hex-string int, and an over-length
     # plain string. The analyzer must fold or reject these, never crash str().
     10 ** 5000, -(10 ** 5000), "0x" + "f" * 5000, "A" * 20000,
+    # Values for the optional fields: profiles, IDL endpoint strings, presence values.
+    "legacy", "none", "domain-controller", "dc", "RpcServerUseAllProtseqsIf", "RpcServerUseProtseqIfW",
+    "ncacn_np:[\\pipe\\x]", "ncalrpc:x", "D:(A;;GA;;;WD)", "c681d488", "0x401000",
 ]
 _KEYS = ["module", "name", "use_protseq_calls", "interfaces", "api", "protseq", "endpoint", "reachability",
-         "null_session", "interface_scoped", "uuid", "flags", "allow_local_only", "secure_only", "junk", "0"]
+         "null_session", "interface_scoped", "uuid", "flags", "allow_local_only", "secure_only", "junk", "0",
+         "interface", "endpoints", "address", "security_callback", "security_descriptor", "auth_info_registered",
+         "null_session_profile", "protseq", "ep"]
 
 
 def _value(rng: random.Random, depth: int):
@@ -124,3 +129,55 @@ def test_deeply_nested_values_are_bounded():
               "interfaces": [{"uuid": ["deep"], "name": {"k": "v"}, "flags": [["nested"]]}]}
     result = build_transport_matrix(nested, limits=_SMALL)
     assert isinstance(result, dict) and len(result["cells"]) == 1
+
+
+def _structured_candidate(rng: random.Random) -> dict:
+    """A well-shaped analysis exercising the IDL endpoint tables and the optional fields."""
+    names = ["u0", "u1", "MS-EFSR", "missing"]
+    interfaces = []
+    for index in range(rng.randint(0, 5)):
+        entry = {"uuid": names[index % 3], "name": rng.choice(names + [""])}
+        if rng.random() < 0.7:
+            entry["endpoints"] = [rng.choice([
+                {"protseq": rng.choice(["ncacn_np", "ncalrpc", "ncacn_ip_tcp", "junk", ""]),
+                 "endpoint": rng.choice(["\\pipe\\lsarpc", "x", "", "49700"])},
+                rng.choice(["ncacn_np:[\\pipe\\samr]", "ncalrpc", ":", "ncacn_ip_tcp:[1]"]),
+                rng.choice(_ATOMS),
+            ]) for _ in range(rng.randint(0, 9))]
+        for key in ("security_callback", "security_descriptor", "address", "flags"):
+            if rng.random() < 0.3:
+                entry[key] = rng.choice(_ATOMS)
+        interfaces.append(entry)
+    calls = []
+    for _ in range(rng.randint(0, 6)):
+        call = {"api": rng.choice(["RpcServerUseAllProtseqsIf", "RpcServerUseProtseqIfW", "RpcServerUseProtseqEp",
+                                   "RpcServerUseAllProtseqs"]),
+                "protseq": rng.choice(["ncacn_np", "ncalrpc", "ncacn_ip_tcp", "", "mystery"])}
+        for key in ("interface", "endpoint", "reachability", "null_session", "address", "security_descriptor"):
+            if rng.random() < 0.5:
+                call[key] = rng.choice(names + list(_ATOMS[:12]))
+        calls.append(call)
+    analysis = {"use_protseq_calls": calls, "interfaces": interfaces}
+    if rng.random() < 0.3:
+        analysis["null_session_profile"] = rng.choice(["legacy", "none", "dc", "bogus", 7, None])
+    if rng.random() < 0.3:
+        analysis["auth_info_registered"] = rng.choice(_ATOMS[:12])
+    return analysis
+
+
+def test_fuzz_structured_tables_and_optional_fields():
+    rng = random.Random(0x1D1E)
+    checked = 0
+    for _ in range(MUTATIONS):
+        candidate = _structured_candidate(rng)
+        try:
+            result = build_transport_matrix(candidate, limits=_SMALL,
+                                            null_session_profile=rng.choice([None, "none", "bogus"]))
+        except ParseError:
+            continue
+        _check_result(result)
+        assert len(result["protseqs"]) <= _SMALL.max_protseqs
+        for row in result["protseqs"]:
+            assert 0 <= row["call_index"] < len(candidate["use_protseq_calls"])
+        checked += 1
+    assert checked > MUTATIONS // 4

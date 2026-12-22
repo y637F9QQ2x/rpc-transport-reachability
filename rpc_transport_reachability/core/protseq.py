@@ -7,18 +7,24 @@ A Windows RPC server selects its transports by calling one of the
   (the endpoint mapper assigns it); no endpoint string is passed.
 * ``RpcServerUseProtseqEp[A|W|Ex]`` binds a protocol sequence on a *named*
   endpoint supplied as an argument.
-* ``RpcServerUseProtseqIf[Ex]`` binds a protocol sequence for a specific
-  interface rather than process-wide.
-* ``RpcServerUseAllProtseqs[Ex]`` and ``RpcServerUseAllProtseqsIf[Ex]`` bind
-  *every* protocol sequence the host supports, on dynamic endpoints.
+* ``RpcServerUseProtseqIf[Ex]`` binds a protocol sequence on the endpoint the
+  interface specification (the IDL ``[endpoint(...)]`` table) declares for it.
+* ``RpcServerUseAllProtseqs[Ex]`` binds *every* protocol sequence the host
+  supports, on dynamic endpoints.
+* ``RpcServerUseAllProtseqsIf[Ex]`` binds every protocol sequence and endpoint
+  declared in the interface specification. When the caller supplies that table
+  (an interface's ``endpoints`` and the call's ``interface`` reference) the call
+  is expanded into one row per declared entry; otherwise it is modeled
+  conservatively as a bind-all and its cells say so.
 
-The research workflow supplies, per call site, the API name and the backward
-sliced protocol-sequence and endpoint string arguments. This module folds the
-protseq string to a :class:`~.model.ProtseqFamily`, classifies the API variant
-(dynamic vs named endpoint, interface-scoped, bind-all), decides whether the
-family is reachable off the host, and interprets the endpoint string (a named
-pipe known to be anonymously reachable, a raw-TCP port, an ALPC port name). It
-derives none of this from bytes: it reads the facts the caller supplies.
+Any exporter supplies, per call site, the API name and the recovered
+protocol-sequence and endpoint string arguments. This module folds the protseq
+string to a :class:`~.model.ProtseqFamily`, classifies the API variant (dynamic
+vs named endpoint, interface-scoped, bind-all), decides whether the family is
+reachable off the host, and interprets the endpoint string (a named pipe
+treated as anonymously reachable under the selected null-session profile, a
+raw-TCP port, an ALPC port name). It derives none of this from bytes: it reads
+the facts the caller supplies.
 """
 
 from __future__ import annotations
@@ -27,14 +33,17 @@ import re
 from types import MappingProxyType
 from typing import Any, List, Mapping, Tuple
 
-from .coerce import as_bool, as_sequence, bounded_text, fold_text, require_mapping
-from .model import Limits, Protseq, ProtseqFamily, Reachability
+from .coerce import address_text, as_bool, as_present, as_sequence, bounded_text, fold_text, require_mapping
+from .model import Interface, Limits, Protseq, ProtseqFamily, Reachability
 
 __all__ = [
     "DEFAULT_NULL_SESSION_PIPES",
+    "DEFAULT_NULL_SESSION_PROFILE",
     "LOCAL_FAMILIES",
     "NETWORK_FAMILIES",
+    "NULL_SESSION_PROFILES",
     "classify_protseq",
+    "normalize_null_session_profile",
     "normalize_pipe_name",
     "parse_protseq_call",
     "parse_protseqs",
@@ -83,6 +92,19 @@ DEFAULT_NULL_SESSION_PIPES = frozenset({
     "epmapper", "netdfs", "atsvc", "eventlog", "ntsvcs", "scerpc", "winreg",
     "llsrpc", "comnap", "comnode",
 })
+
+#: Selectable null-session assumptions for pipes without an explicit
+#: ``null_session`` field. ``legacy`` (the default, unchanged behavior) is the
+#: NT-era list above; ``domain-controller`` keeps only the pipes a domain
+#: controller still exposes anonymously for compatibility; ``none`` matches a
+#: stock Windows 10/11 or member server, whose ``NullSessionPipes`` is empty and
+#: ``RestrictNullSessAccess`` is 1.
+NULL_SESSION_PROFILES: Mapping[str, frozenset] = MappingProxyType({
+    "legacy": DEFAULT_NULL_SESSION_PIPES,
+    "domain-controller": frozenset({"netlogon", "lsarpc", "samr"}),
+    "none": frozenset(),
+})
+DEFAULT_NULL_SESSION_PROFILE = "legacy"
 
 _WORD = re.compile(r"[^a-z0-9_]+")
 #: An x86 stdcall ``@<bytes>`` suffix, and leading underscores with an optional
@@ -136,8 +158,20 @@ def normalize_pipe_name(endpoint: object) -> str:
     return text
 
 
-def _is_null_session_pipe(endpoint: str) -> bool:
-    return normalize_pipe_name(endpoint) in DEFAULT_NULL_SESSION_PIPES
+def normalize_null_session_profile(raw: object) -> str:
+    """Fold a profile name to a key of :data:`NULL_SESSION_PROFILES` (``""`` when unknown).
+
+    ``"Domain Controller"``, ``"domain_controller"`` and ``"dc"`` all fold to
+    ``"domain-controller"``. Total: never raises.
+    """
+    text = _WORD.sub("-", fold_text(raw).strip().lower().replace(" ", "-")).strip("-").replace("_", "-")
+    if text in ("dc", "domaincontroller"):
+        text = "domain-controller"
+    return text if text in NULL_SESSION_PROFILES else ""
+
+
+def _is_null_session_pipe(endpoint: str, profile: str = DEFAULT_NULL_SESSION_PROFILE) -> bool:
+    return normalize_pipe_name(endpoint) in NULL_SESSION_PROFILES.get(profile, DEFAULT_NULL_SESSION_PIPES)
 
 
 def _classify_api(api: str) -> "Tuple[bool, bool, bool]":
@@ -158,14 +192,44 @@ def _classify_api(api: str) -> "Tuple[bool, bool, bool]":
     return binds_all, named_endpoint, interface_scoped
 
 
-def parse_protseq_call(entry: Mapping[str, Any], index: int, max_name_len: int) -> Protseq:
+def _declared_reachability(entry: Mapping[str, Any], default: Reachability) -> "Tuple[Reachability, bool]":
+    """Apply the optional ``reachability`` override; returns ``(reach, ignored)``."""
+    if "reachability" not in entry:
+        return default, False
+    declared = fold_text(entry.get("reachability")).strip().lower()
+    for member in Reachability:
+        if declared == member.value:
+            return member, False
+    return default, True
+
+
+def _null_session(entry: Mapping[str, Any], family: ProtseqFamily, endpoint: str,
+                  profile: str) -> "Tuple[bool, str]":
+    """``(null_session, basis)`` for one row: the declared value wins over the profile."""
+    if "null_session" in entry:
+        value = as_bool(entry.get("null_session"))
+        return value, ("declared" if value else "")
+    value = family is ProtseqFamily.NCACN_NP and _is_null_session_pipe(endpoint, profile)
+    return value, (profile if value else "")
+
+
+def parse_protseq_call(entry: Mapping[str, Any], index: int, max_name_len: int,
+                       null_session_profile: str = DEFAULT_NULL_SESSION_PROFILE) -> Protseq:
     """Interpret one supplied ``RpcServerUseProtseq*`` call site.
 
     ``entry`` carries ``api`` (the function name), ``protseq`` and ``endpoint``
-    (the backward-sliced string arguments), and optional ``null_session`` /
-    ``interface_scoped`` overrides. Malformed scalars are rejected by the
-    bounded coercion helpers; this function does not raise for a missing field.
+    (the recovered string arguments), and optional ``null_session`` /
+    ``interface_scoped`` / ``reachability`` overrides, an ``address`` and an
+    endpoint ``security_descriptor`` (presence only). Malformed scalars are
+    rejected by the bounded coercion helpers; this function does not raise for a
+    missing field.
     """
+    return _parse_call(entry, index, max_name_len, null_session_profile)[0]
+
+
+def _parse_call(entry: Mapping[str, Any], index: int, max_name_len: int,
+                profile: str) -> "Tuple[Protseq, bool]":
+    """:func:`parse_protseq_call` plus whether an invalid ``reachability`` override was ignored."""
     where = f"use_protseq_calls[{index}]"
     api = bounded_text(entry.get("api") or entry.get("name"), max_name_len, where)
     binds_all, named_endpoint, scoped_api = _classify_api(api)
@@ -180,22 +244,11 @@ def parse_protseq_call(entry: Mapping[str, Any], index: int, max_name_len: int) 
     endpoint = bounded_text(entry.get("endpoint") or entry.get("ep"), max_name_len, where)
     has_endpoint = named_endpoint or bool(endpoint)
 
-    reach = reachability_for(family)
-    if "reachability" in entry:
-        declared = fold_text(entry.get("reachability")).strip().lower()
-        for member in Reachability:
-            if declared == member.value:
-                reach = member
-                break
-
-    if "null_session" in entry:
-        null_session = as_bool(entry.get("null_session"))
-    else:
-        null_session = family is ProtseqFamily.NCACN_NP and _is_null_session_pipe(endpoint)
-
+    reach, ignored = _declared_reachability(entry, reachability_for(family))
+    null_session, basis = _null_session(entry, family, endpoint, profile)
     interface_scoped = scoped_api or as_bool(entry.get("interface_scoped"))
 
-    return Protseq(
+    protseq = Protseq(
         index=index,
         api=api,
         family=family,
@@ -206,15 +259,113 @@ def parse_protseq_call(entry: Mapping[str, Any], index: int, max_name_len: int) 
         null_session=null_session,
         binds_all=binds_all,
         interface_scoped=interface_scoped,
+        address=address_text(entry.get("address"), max_name_len, where),
+        security_descriptor=as_present(entry.get("security_descriptor")),
+        null_session_basis=basis,
     )
+    return protseq, ignored
 
 
-def parse_protseqs(raw_calls: Any, limits: Limits) -> "Tuple[Tuple[Protseq, ...], Tuple[str, ...], bool, int]":
+def _table_for(entry: Mapping[str, Any], tables: "Mapping[str, Interface]", max_name_len: int,
+               where: str) -> "Tuple[Tuple[str, str], ...]":
+    """The IDL endpoint table of the interface a call names (empty when none is known)."""
+    if not tables:
+        return ()
+    ref = bounded_text(entry.get("interface") or entry.get("interface_uuid") or entry.get("uuid"),
+                       max_name_len, where).strip().lower()
+    if not ref:
+        return ()
+    iface = tables.get(ref)
+    return iface.endpoints if iface is not None else ()
+
+
+def _expand(protseq: Protseq, entry: Mapping[str, Any], table: "Tuple[Tuple[str, str], ...]",
+            profile: str) -> "List[Protseq]":
+    """Apply an interface's IDL endpoint table to an ``RpcServerUse*If`` call.
+
+    A bind-all ``If`` call becomes one row per declared ``(protseq, endpoint)``;
+    a single-protseq ``If`` call with no endpoint argument takes the endpoint
+    the table declares for its protocol sequence. Any other call is unchanged.
+    """
+    if not table or not protseq.interface_scoped:
+        return [protseq]
+    if protseq.binds_all:
+        rows = []
+        for raw, endpoint in table:
+            family = classify_protseq(raw)
+            reach, _ignored = _declared_reachability(entry, reachability_for(family))
+            null_session, basis = _null_session(entry, family, endpoint, profile)
+            rows.append(Protseq(
+                index=protseq.index, api=protseq.api, family=family, raw=raw, endpoint=endpoint,
+                has_endpoint=bool(endpoint), reachability=reach, null_session=null_session,
+                binds_all=False, interface_scoped=True, call_index=protseq.index, address=protseq.address,
+                security_descriptor=protseq.security_descriptor, null_session_basis=basis,
+                from_interface_table=True,
+            ))
+        return rows
+    if protseq.endpoint:
+        return [protseq]
+    for raw, endpoint in table:
+        if endpoint and classify_protseq(raw) is protseq.family and protseq.family is not ProtseqFamily.OTHER:
+            null_session, basis = _null_session(entry, protseq.family, endpoint, profile)
+            return [Protseq(
+                index=protseq.index, api=protseq.api, family=protseq.family, raw=protseq.raw,
+                endpoint=endpoint, has_endpoint=True, reachability=protseq.reachability,
+                null_session=null_session, binds_all=False, interface_scoped=True, call_index=protseq.call_index,
+                address=protseq.address, security_descriptor=protseq.security_descriptor,
+                null_session_basis=basis, from_interface_table=True,
+            )]
+    return [protseq]
+
+
+def _reindex(rows: "List[Protseq]") -> "List[Protseq]":
+    """Give each row its position as ``index`` and keep the originating call in ``call_index``."""
+    out = []
+    for position, row in enumerate(rows):
+        source = row.source_call
+        if position == row.index and row.call_index < 0:
+            out.append(row)
+            continue
+        out.append(Protseq(
+            index=position, api=row.api, family=row.family, raw=row.raw, endpoint=row.endpoint,
+            has_endpoint=row.has_endpoint, reachability=row.reachability, null_session=row.null_session,
+            binds_all=row.binds_all, interface_scoped=row.interface_scoped, call_index=source,
+            address=row.address, security_descriptor=row.security_descriptor,
+            null_session_basis=row.null_session_basis, from_interface_table=row.from_interface_table,
+        ))
+    return out
+
+
+def interface_tables(interfaces: "Tuple[Interface, ...]") -> "Mapping[str, Interface]":
+    """Interfaces with a supplied IDL endpoint table, keyed by lowercase UUID and name.
+
+    The first interface claiming a key wins, so a duplicate UUID cannot swap the
+    table under a call.
+    """
+    found: dict = {}
+    for iface in interfaces:
+        if not iface.endpoints:
+            continue
+        for key in (iface.uuid.strip().lower(), iface.name.strip().lower()):
+            if key and key not in found:
+                found[key] = iface
+    return MappingProxyType(found)
+
+
+def parse_protseqs(raw_calls: Any, limits: Limits, *,
+                   null_session_profile: str = DEFAULT_NULL_SESSION_PROFILE,
+                   tables: "Mapping[str, Interface] | None" = None,
+                   ) -> "Tuple[Tuple[Protseq, ...], Tuple[str, ...], bool, int]":
     """Parse the list of call sites into protseqs, capped at ``limits.max_protseqs``.
 
     Returns ``(protseqs, warnings, truncated, seen)``. A list longer than the cap
     is truncated and recorded (``truncated`` and an "at least" warning), never
-    dropped silently, so a report is still produced on oversized input.
+    dropped silently, so a report is still produced on oversized input. The
+    rows an ``RpcServerUseAllProtseqsIf`` call expands to (``tables``, from
+    :func:`interface_tables`) share that cap. One bounded warning each names
+    the call sites whose reachability stays undecided (protocol sequence not
+    recovered or not recognized), an ignored ``reachability`` override, and a
+    repeated ``(protocol sequence, endpoint)`` binding.
     """
     calls = as_sequence(raw_calls, "use_protseq_calls")
     seen = len(calls)
@@ -228,8 +379,63 @@ def parse_protseqs(raw_calls: Any, limits: Limits) -> "Tuple[Tuple[Protseq, ...]
             f"input lists at least {seen} UseProtseq* call sites; only the first "
             f"{limits.max_protseqs} were analyzed"
         )
-    protseqs: List[Protseq] = []
+    rows: List[Protseq] = []
+    ignored: List[int] = []
+    expanded_over = 0
     for index, entry in enumerate(processed):
-        item = require_mapping(entry, f"use_protseq_calls[{index}]")
-        protseqs.append(parse_protseq_call(item, index, limits.max_name_len))
-    return tuple(protseqs), tuple(warnings), truncated, seen
+        where = f"use_protseq_calls[{index}]"
+        item = require_mapping(entry, where)
+        protseq, bad_override = _parse_call(item, index, limits.max_name_len, null_session_profile)
+        if bad_override:
+            ignored.append(index)
+        table = _table_for(item, tables or {}, limits.max_name_len, where) if protseq.interface_scoped else ()
+        for row in _expand(protseq, item, table, null_session_profile):
+            if len(rows) >= limits.max_protseqs:
+                expanded_over += 1
+                continue
+            rows.append(row)
+    if expanded_over:
+        truncated = True
+        warnings.append(
+            f"interface endpoint tables expand the call sites to at least {len(rows) + expanded_over} "
+            f"transport rows; only the first {limits.max_protseqs} were analyzed"
+        )
+    protseqs = tuple(_reindex(rows))
+    warnings.extend(_quality_warnings(protseqs, ignored))
+    return protseqs, tuple(warnings), truncated, seen
+
+
+def _quality_warnings(protseqs: "Tuple[Protseq, ...]", ignored: "List[int]") -> "List[str]":
+    """Bounded warnings for undecided reachability, ignored overrides and repeated bindings."""
+    warnings: List[str] = []
+    undecided = [row for row in protseqs if row.reachability is Reachability.UNKNOWN]
+    if undecided:
+        empty = sum(1 for row in undecided if not row.raw)
+        warnings.append(
+            f"at least {len(undecided)} transport row(s) have an unrecovered or unrecognized protocol "
+            f"sequence ({empty} empty, {len(undecided) - empty} unrecognized); reachability undecided "
+            f"(first: use_protseq_calls[{undecided[0].source_call}])"
+        )
+    if ignored:
+        warnings.append(
+            f"at least {len(ignored)} call site(s) carry a reachability override that is not one of "
+            f"local, network or unknown; it was ignored (first: use_protseq_calls[{ignored[0]}])"
+        )
+    first_seen: dict = {}
+    repeats = 0
+    first_repeat = ""
+    for row in protseqs:
+        key = (row.family.value, row.raw.strip().lower(), row.endpoint.strip().lower())
+        if key in first_seen:
+            if not repeats:
+                first_repeat = (f"use_protseq_calls[{row.source_call}] repeats "
+                                f"use_protseq_calls[{first_seen[key]}]")
+            repeats += 1
+        else:
+            first_seen[key] = row.source_call
+    if repeats:
+        warnings.append(
+            f"at least {repeats} transport row(s) repeat an earlier (protocol sequence, endpoint) binding; "
+            f"their cells are listed and counted again (first: {first_repeat})"
+        )
+    return warnings

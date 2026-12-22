@@ -127,3 +127,31 @@ def test_write_json(tmp_path):
     out = tmp_path / "out.json"
     adapter.write_json(str(out), '{"a": 1}\n')
     assert out.read_text(encoding="utf-8") == '{"a": 1}\n'
+
+
+def test_metadata_problem_tells_absent_from_malformed():
+    absent = binaryninja.BinaryView()
+    assert adapter.metadata_problem(absent) is None
+    assert adapter.metadata_problem(object()) is None
+    assert adapter.metadata_problem(None) is None
+    good = binaryninja.BinaryView()
+    good.store_metadata(adapter.METADATA_KEY, {"interfaces": []})
+    assert adapter.metadata_problem(good) is None
+    good_text = binaryninja.BinaryView()
+    good_text.store_metadata(adapter.METADATA_KEY, json.dumps({"interfaces": []}))
+    assert adapter.metadata_problem(good_text) is None
+    bad = binaryninja.BinaryView()
+    bad.store_metadata(adapter.METADATA_KEY, "{not json")
+    assert "is not valid JSON" in adapter.metadata_problem(bad)
+    listed = binaryninja.BinaryView()
+    listed.store_metadata(adapter.METADATA_KEY, "[1, 2]")
+    assert "must be a JSON object" in adapter.metadata_problem(listed)
+    number = binaryninja.BinaryView()
+    number.store_metadata(adapter.METADATA_KEY, 42)
+    assert "holds a int, not a JSON object" in adapter.metadata_problem(number)
+    broken = binaryninja.BinaryView()
+    broken.metadata_error = RuntimeError("backend down")
+    assert "could not read metadata" in adapter.metadata_problem(broken)
+    # analysis_from_metadata keeps folding all of these to None.
+    for view in (bad, listed, number, broken):
+        assert adapter.analysis_from_metadata(view) is None
