@@ -24,8 +24,8 @@ from .model import (
     Protseq,
 )
 
-__all__ = ["PIVOT_MAX_TRANSPORTS", "build_transport_matrix", "markdown_report", "plaintext_report",
-           "report_to_dict", "reported_cell_count"]
+__all__ = ["PIVOT_MAX_TRANSPORTS", "build_transport_matrix", "hidden_cell_count", "markdown_report",
+           "plaintext_report", "report_to_dict", "reported_cell_count"]
 
 _FLAG_LABEL = MappingProxyType({
     Flag.RAW_TCP_NO_ENDPOINT_ACL: "raw TCP, no endpoint ACL",
@@ -100,7 +100,8 @@ def report_to_dict(report: MatrixReport, *,
 
     ``should_cancel`` is an optional callback polled while the (potentially large)
     cell list is rendered; a UI caller passes one that raises to abort.
-    ``progress`` is called as ``progress(done, total)`` at the same points.
+    ``progress`` is called as ``progress(done, total)`` at the same points and
+    once more as ``progress(total, total)`` when every cell is rendered.
     Omitting both keeps the rendering pure.
     """
     flag_counts: Dict[str, int] = {flag.value: 0 for flag in Flag}
@@ -120,6 +121,8 @@ def report_to_dict(report: MatrixReport, *,
             if progress is not None:
                 progress(position, total)
         cells.append(_cell_to_dict(report, cell))
+    if progress is not None:
+        progress(total, total)
     flagged = [entry for entry, cell in zip(cells, report.cells) if cell.is_flagged]
     return {
         "module": report.module,
@@ -231,21 +234,64 @@ def _hidden_note(hidden: int) -> str:
             f"matrix.")
 
 
-def _grouped_rows(report: MatrixReport, shown: List[Cell]) -> "List[Tuple[Cell, int]]":
-    """Collapse cells that repeat an earlier row's transport, endpoint, interface and result."""
-    rows: List[Tuple[Cell, int]] = []
+#: How many distinct call-site addresses one grouped Markdown row names.
+_GROUP_ADDRESSES = 4
+
+
+def _grouped_rows(report: MatrixReport, shown: List[Cell]) -> "List[Tuple[Cell, int, Tuple[str, ...]]]":
+    """Collapse cells that repeat an earlier row's transport, endpoint, interface and result.
+
+    Each row carries the distinct non-empty call-site addresses of the cells it
+    stands for, so a group never hides an address the Address column would
+    show. A row whose protocol sequence was not recovered is never grouped:
+    two such calls are not known to bind the same transport.
+    """
+    rows: List[Tuple[Cell, int, Tuple[str, ...]]] = []
     position: Dict[Tuple[Any, ...], int] = {}
     for cell in shown:
         protseq = report.protseqs[cell.protseq_index]
+        address = (protseq.address,) if protseq.address else ()
+        if not protseq.protseq_recovered:
+            rows.append((cell, 1, address))
+            continue
         key = (protseq.family, protseq.endpoint.strip().lower(), protseq.binds_all, cell.interface_index,
                cell.exposure, cell.flags)
         if key in position:
-            first, count = rows[position[key]]
-            rows[position[key]] = (first, count + 1)
+            first, count, addresses = rows[position[key]]
+            if address and address[0] not in addresses:
+                addresses = addresses + address
+            rows[position[key]] = (first, count + 1, addresses)
         else:
             position[key] = len(rows)
-            rows.append((cell, 1))
+            rows.append((cell, 1, address))
     return rows
+
+
+def _address_text(addresses: "Tuple[str, ...]") -> str:
+    """The Address column of one (possibly grouped) row, naming at most :data:`_GROUP_ADDRESSES`."""
+    if not addresses:
+        return "-"
+    shown = ", ".join(_escape(address) for address in addresses[:_GROUP_ADDRESSES])
+    if len(addresses) > _GROUP_ADDRESSES:
+        shown += f", and at least {len(addresses) - _GROUP_ADDRESSES} more"
+    return shown
+
+
+def hidden_cell_count(report: MatrixReport, *, include_clean: bool = False, max_rows: Optional[int] = None,
+                      grouped: bool = False) -> int:
+    """How many cells a report capped at ``max_rows`` rows leaves out.
+
+    ``grouped`` selects the Markdown pane's counting (identical rows collapse
+    into one "(xN)" row, so ``max_rows`` rows can cover more cells); without it
+    each row is one cell, as in the plain-text pane. ``None`` means no cap.
+    """
+    if max_rows is None:
+        return 0
+    shown = _ordered_cells(report, include_clean)
+    limit = max(0, max_rows)
+    if not grouped:
+        return max(0, len(shown) - limit)
+    return sum(count for _cell, count, _addresses in _grouped_rows(report, shown)[limit:])
 
 
 def _pivot_lines(report: MatrixReport, max_rows: Optional[int]) -> List[str]:
@@ -327,9 +373,8 @@ def markdown_report(report: MatrixReport, title: str, *, include_clean: bool = F
         return "\n".join(lines) + "\n"
 
     rows = _grouped_rows(report, shown)
-    hidden = 0
-    if max_rows is not None and len(rows) > max_rows:
-        hidden = sum(count for _cell, count in rows[max(0, max_rows):])
+    hidden = hidden_cell_count(report, include_clean=include_clean, max_rows=max_rows, grouped=True)
+    if max_rows is not None:
         rows = rows[: max(0, max_rows)]
     with_address = any(protseq.address for protseq in report.protseqs)
     if with_address:
@@ -338,7 +383,7 @@ def markdown_report(report: MatrixReport, title: str, *, include_clean: bool = F
     else:
         lines.append("| Transport | Endpoint | Interface | Exposure | Flags |")
         lines.append("| --- | --- | --- | --- | --- |")
-    for cell, count in rows:
+    for cell, count, addresses in rows:
         protseq = report.protseqs[cell.protseq_index]
         iface = report.interfaces[cell.interface_index]
         endpoint = protseq.endpoint or ("(all)" if protseq.binds_all else "(dynamic)")
@@ -346,7 +391,7 @@ def markdown_report(report: MatrixReport, title: str, *, include_clean: bool = F
         line = (f"| {_escape(transport)} | {_escape(endpoint)} | {_escape(iface.label)} "
                 f"| {cell.exposure.value} | {_escape(_flag_text(cell))} |")
         if with_address:
-            line += f" {_escape(protseq.address) or '-'} |"
+            line += f" {_address_text(addresses)} |"
         lines.append(line)
     if hidden:
         lines.append("")
@@ -365,9 +410,8 @@ def plaintext_report(report: MatrixReport, title: str, *, include_clean: bool = 
     shown = _ordered_cells(report, include_clean)
     if not shown:
         lines.append("No network-exposed interfaces found.")
-    hidden = 0
-    if max_rows is not None and len(shown) > max_rows:
-        hidden = len(shown) - max(0, max_rows)
+    hidden = hidden_cell_count(report, include_clean=include_clean, max_rows=max_rows)
+    if max_rows is not None:
         shown = shown[: max(0, max_rows)]
     for cell in shown:
         protseq = report.protseqs[cell.protseq_index]

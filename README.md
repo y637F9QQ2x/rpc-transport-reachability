@@ -98,7 +98,7 @@ Per call site:
 | `interface_scoped` | optional boolean: treat the call as an `If` variant |
 | `reachability` | optional override: `local`, `network` or `unknown`; any other value is ignored with a warning |
 | `security_descriptor` | optional: the call passes an endpoint security descriptor (presence only, not evaluated) |
-| `address` | optional: the call-site address (integer or text), shown in the report |
+| `address` | optional: the call-site address (integer or text), shown in the report (a value too long to render is ignored with a warning) |
 
 Per interface:
 
@@ -110,8 +110,8 @@ Per interface:
 | `allow_local_only`, `secure_only` | optional booleans that override the flag list |
 | `security_callback` | optional: a security callback is registered (boolean, name or address; presence only) |
 | `security_descriptor` | optional: an interface security descriptor is registered (`RpcServerRegisterIf3`; presence only) |
-| `endpoints` | optional IDL `[endpoint(...)]` table: `[{"protseq": ..., "endpoint": ...}]` or `"ncacn_np:[\\pipe\\x]"` strings |
-| `address` | optional: the registration address, carried into the JSON |
+| `endpoints` | optional IDL `[endpoint(...)]` table: `[{"protseq": ..., "endpoint": ...}]` or `"ncacn_np:[\\pipe\\x]"` strings; at most 256 entries per interface are used (a longer table is cut with a warning), and a value that is not such a list is ignored with a warning |
+| `address` | optional: the registration address, carried into the JSON (a value too long to render is ignored with a warning) |
 
 `flags` are the `RPC_IF_*` flags passed to `RpcServerRegisterIf*`. They are not
 the `RPC_SERVER_INTERFACE.Flags` field of the interface structure (for example
@@ -123,7 +123,10 @@ inventory such as RPC Interface Inventory reports: feeding that field in as
 interface specification declares. When the call names its `interface` and that
 interface supplies `endpoints`, the call is expanded into one transport row per
 declared entry; otherwise it is modeled as a bind-all and its cells say
-"IDL-declared protseq set not supplied". `RpcServerUseProtseqIf` without an
+"IDL-declared protseq set not supplied", or, when tables are supplied but the
+reference matches none of them, "interface reference not resolved to a supplied
+IDL endpoint table" (with a warning). The reference is matched case-insensitively
+against the UUID or name, with or without braces. `RpcServerUseProtseqIf` without an
 `endpoint` takes the endpoint the table declares for its protocol sequence.
 
 When `null_session` is absent, a named pipe is treated as anonymously reachable

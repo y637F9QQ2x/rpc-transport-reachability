@@ -91,7 +91,9 @@ def _cell(protseq: Protseq, iface: Interface, local_only_intent: bool) -> Cell:
         return Cell(protseq.index, iface.index, Exposure.LOCAL_ONLY, (), tuple(reasons))
 
     if protseq.reachability is Reachability.UNKNOWN:
-        if protseq.raw or protseq.binds_all:
+        if protseq.from_interface_table and not protseq.raw:
+            reasons.append("IDL endpoint table entry has no protocol sequence: reachability undecided")
+        elif protseq.raw or protseq.binds_all:
             reasons.append("unrecognized protocol sequence: reachability not determined")
         else:
             reasons.append("protocol sequence not recovered (empty argument): reachability undecided")
@@ -104,7 +106,10 @@ def _cell(protseq: Protseq, iface: Interface, local_only_intent: bool) -> Cell:
 
     reasons.append(f"network transport ({protseq.family.value}) reaches this interface from off the host")
     if protseq.binds_all and protseq.interface_scoped:
-        reasons.append("IDL-declared protseq set not supplied; modeled as bind-all")
+        if protseq.table_status == "unresolved":
+            reasons.append("interface reference not resolved to a supplied IDL endpoint table; modeled as bind-all")
+        else:
+            reasons.append("IDL-declared protseq set not supplied; modeled as bind-all")
 
     if protseq.family in (ProtseqFamily.NCACN_IP_TCP, ProtseqFamily.ALL):
         flags.append(Flag.RAW_TCP_NO_ENDPOINT_ACL)
@@ -125,17 +130,30 @@ def _cell(protseq: Protseq, iface: Interface, local_only_intent: bool) -> Cell:
         mitigations.append(MITIGATION_ENDPOINT_SD)
         reasons.append("an endpoint security descriptor is present on this pipe (not evaluated)")
 
+    # One predicate for "the runtime itself rejects RPC_C_AUTHN_LEVEL_NONE
+    # calls": a registered security callback without
+    # RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH does. The flag and both reasons below
+    # read it, so a cell never says both "requires no authentication" and "the
+    # runtime filters unauthenticated calls". The flag stays (as for secure-only,
+    # an anonymous NULL-session bind still gets through), only the wording differs.
+    callback_filters = iface.security_callback and "allow_callbacks_with_no_auth" not in iface.flags
     if not iface.secure_only:
         flags.append(Flag.UNAUTHENTICATED_NETWORK)
-        reasons.append("interface does not require authentication (no RPC_IF_ALLOW_SECURE_ONLY)")
+        if callback_filters:
+            reasons.append("interface is not RPC_IF_ALLOW_SECURE_ONLY; its security callback makes the runtime "
+                           "reject RPC_C_AUTHN_LEVEL_NONE calls, but an anonymous NULL-session bind can still "
+                           "reach it")
+        else:
+            reasons.append("interface does not require authentication (no RPC_IF_ALLOW_SECURE_ONLY)")
     if iface.security_callback:
         mitigations.append(MITIGATION_CALLBACK)
-        if "allow_callbacks_with_no_auth" in iface.flags:
+        if not callback_filters:
             reasons.append("a security callback is registered, but RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH lets "
                            "unauthenticated calls reach it (callback logic not evaluated)")
         else:
             reasons.append("a security callback is registered; without RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH the "
-                           "runtime filters unauthenticated calls before it (callback logic not evaluated)")
+                           "runtime filters unauthenticated calls before it, but anonymous NULL-session binds "
+                           "still reach the callback (callback logic not evaluated)")
     if iface.security_descriptor:
         mitigations.append(MITIGATION_INTERFACE_SD)
         reasons.append("an interface security descriptor is registered (not evaluated)")

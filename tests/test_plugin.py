@@ -311,3 +311,19 @@ def test_report_window_without_a_cut_logs_no_row_warning(tmp_path):
     binaryninja.queue_response("open", _write(tmp_path, ANALYSIS))
     plugin.cmd_analyze_file(binaryninja.BinaryView())
     assert not any("not shown" in text for text in _warns())
+
+
+def test_report_window_warning_names_each_panes_own_hidden_count(tmp_path, monkeypatch):
+    # Regression: the log counted ungrouped cells, which disagreed with the
+    # Markdown pane's grouped (xN) rows.
+    monkeypatch.setattr(plugin, "UI_MAX_ROWS", 2)
+    binaryninja.UI_ENABLED = True
+    many = {"use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_ip_tcp", "endpoint": "e"}] * 3,
+            "interfaces": [{"uuid": f"u{i}"} for i in range(4)]}
+    bv = binaryninja.BinaryView()
+    binaryninja.queue_response("open", _write(tmp_path, many))
+    plugin.cmd_analyze_file(bv)
+    (_title, markdown, plaintext), = bv.reports
+    assert "at least 6 more cell(s) not shown" in markdown and "at least 10 more cell(s) not shown" in plaintext
+    assert any("at least 6 more cell(s) not shown in the Markdown view and at least 10 in the plain-text view"
+               in text for text in _warns())

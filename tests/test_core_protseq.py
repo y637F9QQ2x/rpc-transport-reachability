@@ -308,3 +308,60 @@ def test_quality_warnings_are_bounded():
               "reachability": "z" * 4000}] * 512
     _rows_, warnings, _t, _s = parse_protseqs(calls, Limits())
     assert len(warnings) == 3 and all(len(warning) < 300 for warning in warnings)
+
+
+def test_oversized_call_address_is_ignored_with_a_warning():
+    # Regression: an over-long integer address used to fail the whole module.
+    protseqs, warnings, _truncated, _seen = parse_protseqs(
+        [{"api": "RpcServerUseProtseqEp", "protseq": "ncalrpc", "address": 10 ** 5000},
+         {"api": "RpcServerUseProtseqEp", "protseq": "ncalrpc", "endpoint": "b", "address": 16}], Limits())
+    assert [row.address for row in protseqs] == ["", "0x10"]
+    assert warnings == ("at least 1 call site address value(s) were too long to render; ignored "
+                        "(first: use_protseq_calls[0])",)
+
+
+def test_interface_reference_is_matched_without_braces_or_case():
+    from rpc_transport_reachability.core.interfaces import parse_interfaces
+    from rpc_transport_reachability.core.protseq import interface_tables, normalize_uuid_key
+
+    assert normalize_uuid_key(" {ABCD-01} ") == "abcd-01"
+    interfaces, _w, _t, _s = parse_interfaces(
+        [{"uuid": "abcd-01", "endpoints": ["ncacn_np:[\\pipe\\x]"]}], Limits())
+    protseqs, warnings, _truncated, _seen = parse_protseqs(
+        [{"api": "RpcServerUseAllProtseqsIf", "interface": "{ABCD-01}"}], Limits(),
+        tables=interface_tables(interfaces))
+    (row,) = protseqs
+    assert row.from_interface_table and row.endpoint == "\\pipe\\x" and not row.binds_all
+    assert warnings == ()
+
+
+def test_unresolved_interface_reference_is_warned_and_marked():
+    # Regression: a reference that matched no supplied table fell back to
+    # bind-all silently, and the cell said the table was not supplied.
+    from rpc_transport_reachability.core.interfaces import parse_interfaces
+    from rpc_transport_reachability.core.protseq import interface_tables
+
+    interfaces, _w, _t, _s = parse_interfaces([{"uuid": "abcd", "endpoints": ["ncalrpc:x"]}], Limits())
+    tables = interface_tables(interfaces)
+    calls = [{"api": "RpcServerUseAllProtseqsIf", "interface": "other"},
+             {"api": "RpcServerUseAllProtseqsIf"},
+             {"api": "RpcServerUseProtseqIf", "protseq": "ncacn_np", "interface": "nope"},
+             {"api": "RpcServerUseProtseqIf", "protseq": "ncacn_np", "endpoint": "\\pipe\\own", "interface": "x"}]
+    protseqs, warnings, _truncated, _seen = parse_protseqs(calls, Limits(), tables=tables)
+    assert [row.table_status for row in protseqs] == ["unresolved", "unresolved", "unresolved", ""]
+    assert ("at least 3 RpcServerUse*If call site(s) name no interface with a supplied IDL endpoint "
+            "table (reference missing or not matched); modeled without the table "
+            "(first: use_protseq_calls[0])") in warnings
+    alone, none_warned, _t2, _s2 = parse_protseqs(calls[:1], Limits(), tables={})
+    assert alone[0].table_status == "not_supplied" and none_warned == ()
+
+
+def test_unrecovered_protseqs_are_not_reported_as_repeats():
+    # Regression: every call with an empty protseq was said to repeat the first.
+    _rows, warnings, _truncated, _seen = parse_protseqs(
+        [{"api": "RpcServerUseProtseqEp", "protseq": ""}, {"api": "RpcServerUseProtseqEp", "protseq": ""},
+         {"api": "RpcServerUseProtseqEp", "protseq": "", "reachability": "network"}], Limits())
+    assert not any("repeat an earlier" in w for w in warnings)
+    _rows, warnings, _truncated, _seen = parse_protseqs(
+        [{"api": "RpcServerUseAllProtseqs"}, {"api": "RpcServerUseAllProtseqs"}], Limits())
+    assert any("at least 1 transport row(s) repeat an earlier" in w for w in warnings)

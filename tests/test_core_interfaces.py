@@ -210,16 +210,19 @@ def test_endpoint_table_objects_and_idl_strings():
 
 
 def test_endpoint_table_is_capped_and_validated():
-    with pytest.raises(LimitError):
-        parse_interface({"uuid": "u", "endpoints": ["ncalrpc:x"] * 5}, 0, 4096, 256, 4)
-    with pytest.raises(ParseError):
-        parse_interface({"uuid": "u", "endpoints": [42]}, 0, 4096, 256)
-    with pytest.raises(ParseError):
-        parse_interface({"uuid": "u", "endpoints": "ncalrpc:x"}, 0, 4096, 256)
-    with pytest.raises(ParseError):
-        parse_interface({"uuid": "u", "endpoints": [{"protseq": "ncacn_np", "endpoint": "A" * 100}]}, 0, 64, 256)
-    with pytest.raises(LimitError):
-        parse_interfaces([{"uuid": "u", "endpoints": ["ncalrpc:x"] * 3}], Limits(max_endpoints_per_interface=2))
+    # The endpoint table is optional: a long table is cut, a malformed one is
+    # treated as absent; neither fails the module (parse_interfaces warns).
+    capped = parse_interface({"uuid": "u", "endpoints": [f"ncalrpc:x{i}" for i in range(5)]}, 0, 4096, 256, 4)
+    assert capped.endpoints == tuple(("ncalrpc", f"x{i}") for i in range(4))
+    assert parse_interface({"uuid": "u", "endpoints": [42]}, 0, 4096, 256).endpoints == ()
+    assert parse_interface({"uuid": "u", "endpoints": "ncalrpc:x"}, 0, 4096, 256).endpoints == ()
+    long_text = [{"protseq": "ncacn_np", "endpoint": "A" * 100}]
+    assert parse_interface({"uuid": "u", "endpoints": long_text}, 0, 64, 256).endpoints == ()
+    interfaces, warnings, truncated, _seen = parse_interfaces(
+        [{"uuid": "u", "endpoints": ["ncalrpc:x"] * 3}], Limits(max_endpoints_per_interface=2))
+    assert interfaces[0].endpoints == (("ncalrpc", "x"),) * 2 and truncated
+    assert warnings == ("at least 1 interface(s) declare more than 2 IDL endpoints; only the first 2 of each "
+                        "were used (first: interfaces[0])",)
 
 
 def test_interfaces_docstring_no_longer_claims_secure_only_blocks_null_sessions():
@@ -228,3 +231,37 @@ def test_interfaces_docstring_no_longer_claims_secure_only_blocks_null_sessions(
     text = interfaces.__doc__
     assert "blocks the anonymous" not in text
     assert "NULL session" in text and "RPC_SERVER_INTERFACE.Flags" in text
+
+
+def test_long_endpoint_table_is_truncated_not_fatal_at_the_default_cap():
+    # Regression: 65+ entries used to raise LimitError and abort the matrix.
+    assert Limits().max_endpoints_per_interface >= 256
+    table = [f"ncacn_ip_tcp:{i}" for i in range(300)]
+    from rpc_transport_reachability.core.matrix import build_matrix
+
+    report = build_matrix({"use_protseq_calls": [{"api": "RpcServerUseAllProtseqsIf", "interface": "u"}],
+                           "interfaces": [{"uuid": "u", "endpoints": table}]})
+    assert report.truncated
+    assert any("declare more than 256 IDL endpoints; only the first 256 of each were used" in w
+               for w in report.warnings)
+    assert len(report.protseqs) == 256
+
+
+def test_malformed_optional_interface_fields_are_ignored_with_one_warning_each():
+    # Regression: a non-list endpoints value or an over-long integer address
+    # used to raise ParseError and fail the whole module.
+    entries = [{"uuid": "a", "endpoints": "ncalrpc:x", "address": 10 ** 5000},
+               {"uuid": "b", "endpoints": {"protseq": "ncalrpc"}, "address": "A" * 5000},
+               {"uuid": "c", "endpoints": [42], "address": 0x401000}]
+    interfaces, warnings, truncated, _seen = parse_interfaces(entries, Limits())
+    assert [iface.endpoints for iface in interfaces] == [(), (), ()]
+    assert [iface.address for iface in interfaces] == ["", "", "0x401000"]
+    assert not truncated
+    assert warnings == (
+        "at least 3 interface endpoints value(s) were not a list of protseq/endpoint entries within the length "
+        "limit; ignored (first: interfaces[0])",
+        "at least 2 interface address value(s) were too long to render; ignored (first: interfaces[0])",
+    )
+    # Required structure stays strict.
+    with pytest.raises(ParseError):
+        parse_interfaces([{"uuid": "u" * 5000}], Limits())

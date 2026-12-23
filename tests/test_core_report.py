@@ -334,7 +334,7 @@ def test_report_to_dict_reports_progress():
     report = build_matrix(ANALYSIS)
     seen = []
     report_to_dict(report, progress=lambda done, total: seen.append((done, total)))
-    assert seen == [(0, 4)]
+    assert seen == [(0, 4), (4, 4)]  # the last call reports completion
 
 
 MANY = {
@@ -449,3 +449,45 @@ def test_output_byte_budget_holds_with_every_reason_and_mitigation(budget):
     assert result["truncated"]
     ascii_size, utf8_size = _serialized_sizes(result)
     assert ascii_size <= budget and utf8_size <= budget
+
+
+def test_grouped_markdown_rows_name_every_distinct_address():
+    # Regression: an (xN) group showed only its first call's address.
+    calls = [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_ip_tcp", "endpoint": "e", "address": a}
+             for a in (0x10, 0x20, 0x10, None, 0x30, 0x40, 0x50)]
+    report = build_matrix({"use_protseq_calls": calls, "interfaces": [{"uuid": "u", "name": "A"}]})
+    rows = [line for line in markdown_report(report, "T").splitlines() if line.startswith("| ncacn_ip_tcp")]
+    assert len(rows) == 1 and rows[0].startswith("| ncacn_ip_tcp (x7) |")
+    assert rows[0].endswith(" 0x10, 0x20, 0x30, 0x40, and at least 1 more |")
+    mixed = build_matrix({"use_protseq_calls": [dict(calls[0]), dict(calls[0], endpoint="f", address=None)],
+                          "interfaces": [{"uuid": "u", "name": "A"}]})
+    rows = [line for line in markdown_report(mixed, "T").splitlines() if line.startswith("| ncacn_ip_tcp")]
+    assert rows[0].endswith(" 0x10 |") and rows[1].endswith(" - |")
+
+
+def test_unrecovered_protseq_rows_are_not_grouped():
+    report = build_matrix({"use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": ""}] * 2,
+                           "interfaces": [{"uuid": "u"}]})
+    md = markdown_report(report, "T", include_clean=True)
+    assert "(x2)" not in md
+    assert len([line for line in md.splitlines() if line.startswith("| other")]) == 2
+
+
+def test_hidden_cell_count_matches_each_pane():
+    # Regression: the Markdown pane groups rows, so its hidden count differs
+    # from the plain-text pane's; each pane must state its own.
+    from rpc_transport_reachability.core.report import hidden_cell_count
+
+    calls = [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_ip_tcp", "endpoint": "e"}] * 3
+    report = build_matrix({"use_protseq_calls": calls, "interfaces": [{"uuid": f"u{i}"} for i in range(4)]})
+    assert hidden_cell_count(report, max_rows=None) == 0
+    assert hidden_cell_count(report, max_rows=2) == 10
+    assert hidden_cell_count(report, max_rows=2, grouped=True) == 6
+    assert "at least 6 more cell(s) not shown" in markdown_report(report, "T", max_rows=2)
+    assert "at least 10 more cell(s) not shown" in plaintext_report(report, "T", max_rows=2)
+
+
+def test_report_to_dict_reports_completion_on_an_empty_grid():
+    seen = []
+    report_to_dict(build_matrix({}), progress=lambda done, total: seen.append((done, total)))
+    assert seen == [(0, 0)]

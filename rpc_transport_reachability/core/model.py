@@ -122,7 +122,7 @@ class Limits:
     max_cells: int = 200000
     max_output_bytes: int = 128 * 1024 * 1024
     #: Entries an interface's IDL endpoint table (``endpoints``) may list.
-    max_endpoints_per_interface: int = 64
+    max_endpoints_per_interface: int = 256
 
 
 DEFAULT_LIMITS = Limits()
@@ -156,11 +156,25 @@ class Protseq:
     #: Whether the protocol sequence or endpoint came from the interface's IDL
     #: endpoint table rather than the call's own arguments.
     from_interface_table: bool = False
+    #: For an ``RpcServerUse*If`` call that was not expanded from an IDL endpoint
+    #: table: ``"not_supplied"`` (the input supplies no table at all) or
+    #: ``"unresolved"`` (tables were supplied, but the call's interface reference
+    #: names none of them). ``""`` otherwise.
+    table_status: str = ""
 
     @property
     def source_call(self) -> int:
         """The index of the input call site this row was built from."""
         return self.index if self.call_index < 0 else self.call_index
+
+    @property
+    def protseq_recovered(self) -> bool:
+        """Whether the row's protocol sequence is known (a recovered string, or a bind-all).
+
+        Two rows whose protocol sequence was not recovered are not the same
+        binding, so repeat detection and report grouping skip them.
+        """
+        return self.binds_all or bool(self.raw.strip())
 
     @property
     def network_capable(self) -> bool:

@@ -30,10 +30,11 @@ the facts the caller supplies.
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from types import MappingProxyType
 from typing import Any, List, Mapping, Tuple
 
-from .coerce import address_text, as_bool, as_present, as_sequence, bounded_text, fold_text, require_mapping
+from .coerce import as_bool, as_present, as_sequence, bounded_text, fold_text, optional_address, require_mapping
 from .model import Interface, Limits, Protseq, ProtseqFamily, Reachability
 
 __all__ = [
@@ -45,6 +46,7 @@ __all__ = [
     "classify_protseq",
     "normalize_null_session_profile",
     "normalize_pipe_name",
+    "normalize_uuid_key",
     "parse_protseq_call",
     "parse_protseqs",
     "reachability_for",
@@ -158,6 +160,17 @@ def normalize_pipe_name(endpoint: object) -> str:
     return text
 
 
+def normalize_uuid_key(raw: object) -> str:
+    """Fold an interface UUID or name to the key interface tables are matched by.
+
+    Surrounding whitespace and braces are dropped and the text is lowercased, so
+    ``{12345678-...}``, ``12345678-...`` and ``12345678-...`` in upper case all
+    name the same interface. Total: an oversized or non-string value folds to
+    ``""``.
+    """
+    return fold_text(raw).strip().strip("{}").strip().lower()
+
+
 def normalize_null_session_profile(raw: object) -> str:
     """Fold a profile name to a key of :data:`NULL_SESSION_PROFILES` (``""`` when unknown).
 
@@ -228,8 +241,12 @@ def parse_protseq_call(entry: Mapping[str, Any], index: int, max_name_len: int,
 
 
 def _parse_call(entry: Mapping[str, Any], index: int, max_name_len: int,
-                profile: str) -> "Tuple[Protseq, bool]":
-    """:func:`parse_protseq_call` plus whether an invalid ``reachability`` override was ignored."""
+                profile: str) -> "Tuple[Protseq, bool, bool]":
+    """:func:`parse_protseq_call` plus whether an invalid ``reachability`` override was ignored.
+
+    The third value is false when the optional ``address`` was too long to
+    render and was therefore treated as absent.
+    """
     where = f"use_protseq_calls[{index}]"
     api = bounded_text(entry.get("api") or entry.get("name"), max_name_len, where)
     binds_all, named_endpoint, scoped_api = _classify_api(api)
@@ -247,6 +264,7 @@ def _parse_call(entry: Mapping[str, Any], index: int, max_name_len: int,
     reach, ignored = _declared_reachability(entry, reachability_for(family))
     null_session, basis = _null_session(entry, family, endpoint, profile)
     interface_scoped = scoped_api or as_bool(entry.get("interface_scoped"))
+    address, address_ok = optional_address(entry.get("address"), max_name_len)
 
     protseq = Protseq(
         index=index,
@@ -259,24 +277,30 @@ def _parse_call(entry: Mapping[str, Any], index: int, max_name_len: int,
         null_session=null_session,
         binds_all=binds_all,
         interface_scoped=interface_scoped,
-        address=address_text(entry.get("address"), max_name_len, where),
+        address=address,
         security_descriptor=as_present(entry.get("security_descriptor")),
         null_session_basis=basis,
     )
-    return protseq, ignored
+    return protseq, ignored, address_ok
 
 
 def _table_for(entry: Mapping[str, Any], tables: "Mapping[str, Interface]", max_name_len: int,
-               where: str) -> "Tuple[Tuple[str, str], ...]":
-    """The IDL endpoint table of the interface a call names (empty when none is known)."""
+               where: str) -> "Tuple[Tuple[Tuple[str, str], ...], str]":
+    """The IDL endpoint table of the interface a call names, and why it is empty.
+
+    Returns ``(table, status)``: ``status`` is ``""`` when a table was found,
+    ``"not_supplied"`` when the input supplies no table at all, and
+    ``"unresolved"`` when tables exist but the call's interface reference is
+    missing or names none of them.
+    """
     if not tables:
-        return ()
-    ref = bounded_text(entry.get("interface") or entry.get("interface_uuid") or entry.get("uuid"),
-                       max_name_len, where).strip().lower()
-    if not ref:
-        return ()
-    iface = tables.get(ref)
-    return iface.endpoints if iface is not None else ()
+        return (), "not_supplied"
+    ref = normalize_uuid_key(bounded_text(entry.get("interface") or entry.get("interface_uuid")
+                                          or entry.get("uuid"), max_name_len, where))
+    iface = tables.get(ref) if ref else None
+    if iface is None:
+        return (), "unresolved"
+    return iface.endpoints, ""
 
 
 def _expand(protseq: Protseq, entry: Mapping[str, Any], table: "Tuple[Tuple[str, str], ...]",
@@ -332,12 +356,13 @@ def _reindex(rows: "List[Protseq]") -> "List[Protseq]":
             binds_all=row.binds_all, interface_scoped=row.interface_scoped, call_index=source,
             address=row.address, security_descriptor=row.security_descriptor,
             null_session_basis=row.null_session_basis, from_interface_table=row.from_interface_table,
+            table_status=row.table_status,
         ))
     return out
 
 
 def interface_tables(interfaces: "Tuple[Interface, ...]") -> "Mapping[str, Interface]":
-    """Interfaces with a supplied IDL endpoint table, keyed by lowercase UUID and name.
+    """Interfaces with a supplied IDL endpoint table, keyed by :func:`normalize_uuid_key` of UUID and name.
 
     The first interface claiming a key wins, so a duplicate UUID cannot swap the
     table under a call.
@@ -346,7 +371,7 @@ def interface_tables(interfaces: "Tuple[Interface, ...]") -> "Mapping[str, Inter
     for iface in interfaces:
         if not iface.endpoints:
             continue
-        for key in (iface.uuid.strip().lower(), iface.name.strip().lower()):
+        for key in (normalize_uuid_key(iface.uuid), normalize_uuid_key(iface.name)):
             if key and key not in found:
                 found[key] = iface
     return MappingProxyType(found)
@@ -364,8 +389,10 @@ def parse_protseqs(raw_calls: Any, limits: Limits, *,
     rows an ``RpcServerUseAllProtseqsIf`` call expands to (``tables``, from
     :func:`interface_tables`) share that cap. One bounded warning each names
     the call sites whose reachability stays undecided (protocol sequence not
-    recovered or not recognized), an ignored ``reachability`` override, and a
-    repeated ``(protocol sequence, endpoint)`` binding.
+    recovered or not recognized), an ignored ``reachability`` override, a
+    repeated ``(protocol sequence, endpoint)`` binding, an ``RpcServerUse*If``
+    call whose interface reference resolves to no supplied endpoint table, and
+    an ``address`` too long to render (treated as absent).
     """
     calls = as_sequence(raw_calls, "use_protseq_calls")
     seen = len(calls)
@@ -381,14 +408,26 @@ def parse_protseqs(raw_calls: Any, limits: Limits, *,
         )
     rows: List[Protseq] = []
     ignored: List[int] = []
+    unresolved: List[int] = []
+    bad_addresses: List[int] = []
     expanded_over = 0
     for index, entry in enumerate(processed):
         where = f"use_protseq_calls[{index}]"
         item = require_mapping(entry, where)
-        protseq, bad_override = _parse_call(item, index, limits.max_name_len, null_session_profile)
+        protseq, bad_override, address_ok = _parse_call(item, index, limits.max_name_len, null_session_profile)
         if bad_override:
             ignored.append(index)
-        table = _table_for(item, tables or {}, limits.max_name_len, where) if protseq.interface_scoped else ()
+        if not address_ok:
+            bad_addresses.append(index)
+        table: "Tuple[Tuple[str, str], ...]" = ()
+        if protseq.interface_scoped:
+            table, status = _table_for(item, tables or {}, limits.max_name_len, where)
+            # The table only matters to a bind-all If call and to an If call
+            # without its own endpoint; only those record why it is missing.
+            if status and (protseq.binds_all or not protseq.endpoint):
+                protseq = replace(protseq, table_status=status)
+                if status == "unresolved":
+                    unresolved.append(index)
         for row in _expand(protseq, item, table, null_session_profile):
             if len(rows) >= limits.max_protseqs:
                 expanded_over += 1
@@ -402,6 +441,17 @@ def parse_protseqs(raw_calls: Any, limits: Limits, *,
         )
     protseqs = tuple(_reindex(rows))
     warnings.extend(_quality_warnings(protseqs, ignored))
+    if unresolved:
+        warnings.append(
+            f"at least {len(unresolved)} RpcServerUse*If call site(s) name no interface with a supplied IDL "
+            f"endpoint table (reference missing or not matched); modeled without the table "
+            f"(first: use_protseq_calls[{unresolved[0]}])"
+        )
+    if bad_addresses:
+        warnings.append(
+            f"at least {len(bad_addresses)} call site address value(s) were too long to render; ignored "
+            f"(first: use_protseq_calls[{bad_addresses[0]}])"
+        )
     return protseqs, tuple(warnings), truncated, seen
 
 
@@ -425,6 +475,10 @@ def _quality_warnings(protseqs: "Tuple[Protseq, ...]", ignored: "List[int]") -> 
     repeats = 0
     first_repeat = ""
     for row in protseqs:
+        if not row.protseq_recovered:
+            # Two calls whose protocol sequence was not recovered are not known
+            # to bind the same transport.
+            continue
         key = (row.family.value, row.raw.strip().lower(), row.endpoint.strip().lower())
         if key in first_seen:
             if not repeats:

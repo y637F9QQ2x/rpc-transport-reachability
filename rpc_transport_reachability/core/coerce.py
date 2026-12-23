@@ -27,12 +27,12 @@ of these helpers, so the bound lives in exactly one place:
 from __future__ import annotations
 
 import sys
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence, Tuple
 
 from .errors import ParseError
 
 __all__ = ["address_text", "as_bool", "as_present", "as_sequence", "bounded_text", "fold_text", "opt_int",
-           "require_mapping"]
+           "optional_address", "require_mapping"]
 
 #: Default text bound for the total folders (matches ``Limits.max_name_len``).
 DEFAULT_MAX_LEN = 4096
@@ -232,3 +232,17 @@ def address_text(value: Any, max_len: int, where: Optional[str] = None) -> str:
             raise ParseError(f"integer value has more than {max_len} digits", where=where)
         return f"-0x{-value:x}" if value < 0 else f"0x{value:x}"
     return bounded_text(value, max_len, where)
+
+
+def optional_address(value: Any, max_len: int) -> "Tuple[str, bool]":
+    """:func:`address_text` for an optional display field: ``(text, ok)``, never raising.
+
+    An address too long to render (an integer past ``max_len`` digits, or text
+    past ``max_len`` characters) folds to ``""`` with ``ok`` false, so the
+    caller can record one warning instead of failing the whole module over a
+    display-only field.
+    """
+    try:
+        return address_text(value, max_len), True
+    except ParseError:
+        return "", False

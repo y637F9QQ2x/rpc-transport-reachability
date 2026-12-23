@@ -359,3 +359,44 @@ def test_matrix_docstring_names_no_unpublished_workflow():
     from rpc_transport_reachability.core import matrix, protseq
 
     assert "research workflow" not in matrix.__doc__ and "research workflow" not in protseq.__doc__
+
+
+def test_security_callback_cell_is_self_consistent():
+    # Regression: a callback without ALLOW_CALLBACKS_WITH_NO_AUTH made the cell
+    # say both "does not require authentication" and "the runtime filters
+    # unauthenticated calls before it".
+    report = build_matrix({
+        "use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_ip_tcp"}],
+        "interfaces": [{"uuid": "a", "security_callback": True},
+                       {"uuid": "b", "security_callback": True, "flags": ["RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH"]},
+                       {"uuid": "c"}],
+    })
+    filtered, open_callback, bare = report.cells
+    assert Flag.UNAUTHENTICATED_NETWORK in filtered.flags
+    assert not any("does not require authentication" in r for r in filtered.reasons)
+    assert any("reject RPC_C_AUTHN_LEVEL_NONE calls, but an anonymous NULL-session bind can still reach it" in r
+               for r in filtered.reasons)
+    assert any("anonymous NULL-session binds still reach the callback" in r for r in filtered.reasons)
+    for cell in (open_callback, bare):
+        assert "interface does not require authentication (no RPC_IF_ALLOW_SECURE_ONLY)" in cell.reasons
+        assert not any("filters unauthenticated calls" in r for r in cell.reasons)
+
+
+def test_unresolved_interface_reference_reason_is_not_not_supplied():
+    report = build_matrix({"use_protseq_calls": [{"api": "RpcServerUseAllProtseqsIf", "interface": "{OTHER}"}],
+                           "interfaces": [{"uuid": "u", "endpoints": ["ncalrpc:x"]}]})
+    (cell,) = report.cells
+    assert ("interface reference not resolved to a supplied IDL endpoint table; modeled as bind-all"
+            in cell.reasons)
+    assert not any("not supplied" in r for r in cell.reasons)
+    assert any("name no interface with a supplied IDL endpoint table" in w for w in report.warnings)
+    braced = build_matrix({"use_protseq_calls": [{"api": "RpcServerUseAllProtseqsIf", "interface": "{U}"}],
+                           "interfaces": [{"uuid": "u", "endpoints": ["ncalrpc:x"]}]})
+    assert braced.cells[0].exposure is Exposure.LOCAL_ONLY and braced.warnings == ()
+
+
+def test_idl_table_entry_without_protseq_gets_its_own_reason():
+    report = build_matrix({"use_protseq_calls": [{"api": "RpcServerUseAllProtseqsIf", "interface": "u"}],
+                           "interfaces": [{"uuid": "u", "endpoints": [{"endpoint": "x"}]}]})
+    (cell,) = report.cells
+    assert cell.reasons == ("IDL endpoint table entry has no protocol sequence: reachability undecided",)

@@ -26,7 +26,7 @@ from . import bn_adapter as adapter
 from .core import build_matrix
 from .core.errors import ParseError
 from .core.protseq import DEFAULT_NULL_SESSION_PROFILE, NULL_SESSION_PROFILES
-from .core.report import markdown_report, plaintext_report, report_to_dict, reported_cell_count
+from .core.report import hidden_cell_count, markdown_report, plaintext_report, report_to_dict
 
 __all__ = ["COMMANDS", "MENU", "SETTINGS", "SETTINGS_GROUP", "AnalysisCancelled", "Options", "register"]
 
@@ -241,11 +241,19 @@ class _MatrixTask(binaryninja.BackgroundTaskThread):
         if self.options.show_report:
             self.progress = f"{TITLE}: rendering the report"
             include = self.options.include_clean
-            hidden = reported_cell_count(report, include) - UI_MAX_ROWS
-            if hidden > 0:
+            # Each pane omits its own count: the Markdown table groups identical
+            # rows as "(xN)", so its capped rows can cover more cells.
+            md_hidden = hidden_cell_count(report, include_clean=include, max_rows=UI_MAX_ROWS, grouped=True)
+            text_hidden = hidden_cell_count(report, include_clean=include, max_rows=UI_MAX_ROWS)
+            if md_hidden == text_hidden and text_hidden > 0:
                 adapter.log("warn", f"the report window lists only the first {UI_MAX_ROWS} cell row(s); at least "
-                                    f"{hidden} more cell(s) not shown; use Export Transport Matrix for the full "
-                                    f"matrix")
+                                    f"{text_hidden} more cell(s) not shown; use Export Transport Matrix for the "
+                                    f"full matrix")
+            elif md_hidden or text_hidden:
+                adapter.log("warn", f"the report window lists only the first {UI_MAX_ROWS} cell row(s); at least "
+                                    f"{md_hidden} more cell(s) not shown in the Markdown view and at least "
+                                    f"{text_hidden} in the plain-text view; use Export Transport Matrix for the "
+                                    f"full matrix")
             adapter.show_report(self.bv, title,
                                 markdown_report(report, title, include_clean=include, max_rows=UI_MAX_ROWS),
                                 plaintext_report(report, title, include_clean=include, max_rows=UI_MAX_ROWS))
