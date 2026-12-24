@@ -13,10 +13,9 @@ below, and raises a logic flag on each contradiction:
    including `RPC_IF_ALLOW_LOCAL_ONLY` and `RPC_IF_ALLOW_SECURE_ONLY`).
 
 The join surfaces interfaces that answer remote callers. For every
-transport-by-interface cell the plugin decides
-the exposure (local-only, runtime-enforced local, network-exposed, or unknown
-when the protocol sequence is missing or not recognized; see Exposure below) and
-sets these flags:
+transport-by-interface cell the plugin decides the exposure (local-only,
+runtime-enforced local, network-exposed, or unknown when the protocol sequence
+is missing or not recognized; see Exposure below) and sets these flags:
 
 - `raw-tcp-no-endpoint-acl`: a network-exposed interface reachable over
   `ncacn_ip_tcp`, or over an `RpcServerUseAllProtseqs` bind-all, which the plugin
@@ -197,10 +196,9 @@ Settings live under `Settings > RPC Transport Reachability`:
   bind-all; the exact per-host set of transports it opens is not enumerated.
   `RpcServerUseAllProtseqsIf` is modeled the same way unless the interface's
   IDL endpoint table is supplied.
-- `multiplexed-transport` is a matrix-level summary, not a per-server defect: the
-  code sets it once for the whole matrix when a network transport carries more
-  than one network-exposed interface, which follows the documented RPC default
-  that every registered interface is reachable over any registered endpoint.
+- `multiplexed-transport` is a matrix-level summary, not a per-server defect: it
+  follows the documented RPC default that every registered interface is
+  reachable over any registered endpoint.
 
 ## Prior art
 
@@ -259,7 +257,7 @@ Opt-in environment variables for the tests:
 | Variable | Effect |
 | --- | --- |
 | `BN_INSTALL_DIR` | path to a Binary Ninja installation, so `tests/test_api_conformance.py` can check the API surface instead of skipping |
-| `RPC_TRANSPORT_REACHABILITY_PERF` | reserved for wall-clock timing assertions; no test is gated on it today, so setting it has no effect, but any future timing check stays behind it so shared CI runners do not fail on timing |
+| `RPC_TRANSPORT_REACHABILITY_PERF` | gates wall-clock timing assertions so shared CI runners do not fail on timing; no test has such an assertion today, so setting it has no effect |
 
 ## License
 
