@@ -111,7 +111,7 @@ class Limits:
     independently, by estimating each row's worst-case byte cost and clamping the
     grid (recorded as a truncation, never dropped silently) so the dict
     :func:`~.report.report_to_dict` produces stays under it. The default is well
-    under the suite's 256 MiB output ceiling, leaving headroom for the pretty
+    under a 256 MiB output ceiling, leaving headroom for the pretty
     printed (``indent=2``) export and the Markdown and plain-text renderings.
     """
 

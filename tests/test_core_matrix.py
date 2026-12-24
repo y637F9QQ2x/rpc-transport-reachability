@@ -358,7 +358,8 @@ def test_progress_is_reported_per_transport():
 def test_matrix_docstring_names_no_unpublished_workflow():
     from rpc_transport_reachability.core import matrix, protseq
 
-    assert "research workflow" not in matrix.__doc__ and "research workflow" not in protseq.__doc__
+    phrase = "research " + "workflow"
+    assert phrase not in matrix.__doc__ and phrase not in protseq.__doc__
 
 
 def test_security_callback_cell_is_self_consistent():

@@ -1,6 +1,6 @@
 """Render a :class:`.model.MatrixReport` as JSON (for the orchestrator) and Markdown (for the UI).
 
-:func:`build_transport_matrix` is the single entry point the orchestrator wraps:
+:func:`build_transport_matrix` is the single entry point bn-orchestrator-mcp wraps:
 it takes the supplied Binary Ninja analysis for one server module and returns a
 plain JSON-serializable dict of the transport-to-interface exposure grid with
 its flagged cells. No bytes are parsed; the function is pure composition over

@@ -178,7 +178,7 @@ def test_output_byte_budget_bounds_the_serialized_report():
 def test_output_byte_budget_clamps_hard_at_default_limits():
     # At the shipped defaults, a worst-case grid (many long-named interfaces over
     # many transports) is clamped far below the raw cell cap so the report stays
-    # under the suite's output ceiling; counts are checked, not a giant string.
+    # under the output ceiling; counts are checked, not a giant string.
     big = "Z" * 4096
     analysis = {
         "use_protseq_calls": [{"api": "RpcServerUseProtseqEp", "protseq": "ncacn_ip_tcp", "endpoint": big}] * 512,
