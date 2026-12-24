@@ -12,15 +12,15 @@ below, and raises a logic flag on each contradiction:
 2. the registered-interface inventory (UUID, name and the `RPC_IF_*` flags,
    including `RPC_IF_ALLOW_LOCAL_ONLY` and `RPC_IF_ALLOW_SECURE_ONLY`).
 
-The join finds interfaces that the developer meant to keep local but that
-answer remote callers. For every transport-by-interface cell the plugin decides
+The join surfaces interfaces that answer remote callers. For every
+transport-by-interface cell the plugin decides
 the exposure (local-only, runtime-enforced local, network-exposed, or unknown
 when the protocol sequence is missing or not recognized; see Exposure below) and
 sets these flags:
 
 - `raw-tcp-no-endpoint-acl`: a network-exposed interface reachable over
-  `ncacn_ip_tcp` or an `RpcServerUseAllProtseqs` bind-all (a TCP endpoint
-  carries no endpoint ACL, so every such cell gets this flag);
+  `ncacn_ip_tcp`, or over an `RpcServerUseAllProtseqs` bind-all, which includes
+  a TCP endpoint; a TCP endpoint carries no endpoint ACL;
 - `null-session-pipe`: a network-exposed interface over `ncacn_np` on a pipe
   treated as anonymously reachable (declared by the input, or by the selected
   null-session profile), where the interface is not secure-only. A secure-only

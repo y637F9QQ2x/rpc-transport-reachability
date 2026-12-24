@@ -5,12 +5,12 @@ registered-interface inventory and its ``RPC_IF_*`` flags (:mod:`.interfaces`)
 into a transport-by-interface matrix, and raise a logic-contradiction flag on
 each cell and on the whole binding.
 
-The join finds interfaces that the developer meant to keep local but that answer
-remote callers. The flags, per the public RPC documentation and CVE-2005-2150:
+The join surfaces interfaces that answer remote callers. The flags, per the
+public RPC documentation and CVE-2005-2150:
 
 * ``raw-tcp-no-endpoint-acl`` - a network-exposed interface reachable over
-  ``ncacn_ip_tcp`` or an ``RpcServerUseAllProtseqs`` bind-all (a TCP endpoint
-  carries no endpoint ACL).
+  ``ncacn_ip_tcp``, or over an ``RpcServerUseAllProtseqs`` bind-all, which
+  includes a TCP endpoint; a TCP endpoint carries no endpoint ACL.
 * ``null-session-pipe`` - a network-exposed interface over ``ncacn_np`` on a pipe
   treated as anonymously reachable (declared by the input, or by the selected
   null-session profile), where the interface is not ``RPC_IF_ALLOW_SECURE_ONLY``.
@@ -24,12 +24,10 @@ remote callers. The flags, per the public RPC documentation and CVE-2005-2150:
 * ``local-only-contradiction`` - an interface that is network-exposed although
   the same process marks another interface ``RPC_IF_ALLOW_LOCAL_ONLY``.
 
-Matrix-level: ``multiplexed-transport`` (one network transport carries several
-interfaces, the documented RPC default that every registered interface is
-reachable over any registered endpoint) and ``binds-all-protseqs``
+Matrix-level: ``multiplexed-transport`` (one network transport carries more than
+one network-exposed interface, the documented RPC default that every registered
+interface is reachable over any registered endpoint) and ``binds-all-protseqs``
 (``RpcServerUseAllProtseqs`` binds every transport the host supports).
-
-The analysis is detection only: it enumerates exposure, it emits no exploit.
 """
 
 from __future__ import annotations
