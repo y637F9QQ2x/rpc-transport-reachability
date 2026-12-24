@@ -12,15 +12,15 @@ below, and raises a logic flag on each contradiction:
 2. the registered-interface inventory (UUID, name and the `RPC_IF_*` flags,
    including `RPC_IF_ALLOW_LOCAL_ONLY` and `RPC_IF_ALLOW_SECURE_ONLY`).
 
-Neither enumeration alone shows the bug. A single bound protocol sequence is a
-fact; a single interface flag is a fact. Only the join reveals that an interface
-the developer meant to keep local is answering remote callers. For every
-transport-by-interface cell the plugin decides the exposure (local-only,
-runtime-enforced local, or network-exposed) and flags:
+The join finds interfaces that the developer meant to keep local but that
+answer remote callers. For every transport-by-interface cell the plugin decides
+the exposure (local-only, runtime-enforced local, network-exposed, or unknown
+when the protocol sequence is missing or not recognized; see Exposure below) and
+sets these flags:
 
 - `raw-tcp-no-endpoint-acl`: a network-exposed interface reachable over
-  `ncacn_ip_tcp` or over an `RpcServerUseAllProtseqs` bind-all, whose endpoints
-  carry no endpoint ACL;
+  `ncacn_ip_tcp` or an `RpcServerUseAllProtseqs` bind-all (a TCP endpoint
+  carries no endpoint ACL, so every such cell gets this flag);
 - `null-session-pipe`: a network-exposed interface over `ncacn_np` on a pipe
   treated as anonymously reachable (declared by the input, or by the selected
   null-session profile), where the interface is not secure-only. A secure-only
@@ -28,19 +28,18 @@ runtime-enforced local, or network-exposed) and flags:
   `RPC_IF_ALLOW_SECURE_ONLY` does not block an anonymous NULL-session bind;
 - `unauthenticated-network`: any network-exposed interface that does not require
   authentication. A registered security callback or interface security
-  descriptor is listed in the cell's `mitigations` and reasons; the flag stays,
-  because presence is not strength;
-- `local-only-contradiction`: an interface left network-exposed although the
-  same process marks another interface `RPC_IF_ALLOW_LOCAL_ONLY`, so the server
-  author demonstrably knew to keep surfaces local.
+  descriptor is listed in the cell's `mitigations` and reasons but does not
+  clear the flag;
+- `local-only-contradiction`: an interface left network-exposed although
+  another interface in the same process carries `RPC_IF_ALLOW_LOCAL_ONLY`.
 
-At the matrix level it summarises `multiplexed-transport` (one network transport
-carries several interfaces, the documented RPC default that every registered
-interface is reachable over any registered endpoint) and `binds-all-protseqs`.
+Two flags describe the whole matrix: `multiplexed-transport` when one network
+transport carries more than one network-exposed interface, and
+`binds-all-protseqs` when a call binds every protocol sequence.
 
-The analysis is detection only. It enumerates exposure and emits no exploit or
-request. It parses no bytes: it consumes the analysis data the caller supplies,
-so it runs offline on any platform.
+The plugin reads only the supplied JSON and reports exposure. It does not parse
+the binary or send RPC requests, so it runs offline on every platform Binary
+Ninja supports (Windows, Linux and macOS).
 
 ## Installation
 
@@ -144,8 +143,8 @@ Run the commands from the `Plugins > RPC Transport Reachability` menu:
 - `Plugins > RPC Transport Reachability > Build Transport-To-Interface Matrix...`
   loads an exported analysis JSON file and shows the exposure matrix.
 - `Plugins > RPC Transport Reachability > Build Transport Matrix from View Metadata`
-  analyzes analysis data stored in this view's metadata (under
-  `rpc_transport_reachability.analysis`), which an exporter can write. A value
+  builds the matrix from the analysis JSON stored in this view's metadata under
+  `rpc_transport_reachability.analysis`, where an exporter can write it. A value
   that is not valid JSON or not a JSON object is reported as an error.
 - `Plugins > RPC Transport Reachability > Export Transport Matrix...`
   loads an analysis JSON file and writes the full matrix as JSON.
@@ -180,13 +179,12 @@ Settings live under `Settings > RPC Transport Reachability`:
 
 ## Limitations
 
-- The quality of a row depends on the accuracy of the supplied analysis: the
-  recovered call sites, the sliced protocol-sequence and endpoint strings and
-  the interface flags are all taken as given. The plugin composes those facts,
-  it does not recover them from the binary.
+- Every row is only as accurate as the supplied call sites, sliced
+  protocol-sequence and endpoint strings and interface flags, which the plugin
+  takes as given.
 - `RPC_IF_ALLOW_LOCAL_ONLY` is read as the runtime enforcing local-only reach;
   an interface that is reachable through a different code path is out of scope.
-- The null-session judgement uses the selected profile's pipe names; a
+- The null-session check uses the selected profile's pipe names; a
   deployment's actual `NullSessionPipes` configuration can differ. Supply
   `null_session` per call site to be exact.
 - `RPC_IF_ALLOW_SECURE_ONLY` only requires an authentication level above NONE;
@@ -199,9 +197,9 @@ Settings live under `Settings > RPC Transport Reachability`:
   bind-all; the exact per-host set of transports it opens is not enumerated.
   `RpcServerUseAllProtseqsIf` is modeled the same way unless the interface's
   IDL endpoint table is supplied.
-- The `multiplexed-transport` summary restates a documented default of the RPC
-  runtime, not a per-server defect; it is meaningful as the exposure consequence
-  of binding a network transport, which is why it is a summary note.
+- `multiplexed-transport` follows from a documented default of the RPC runtime
+  (every registered interface is reachable over any registered endpoint), so
+  the plugin reports it once for the whole matrix.
 
 ## Prior art
 
@@ -243,7 +241,7 @@ This project is not affiliated with or endorsed by any of them.
 
 ## Development
 
-Run the tests the way CI does, under CPython 3.10 to 3.13:
+Run the tests as `.github/workflows/ci.yml` defines them, under CPython 3.10 to 3.13:
 
 ```
 python -m pip install pytest "coverage[toml]"
@@ -260,7 +258,7 @@ Opt-in environment variables for the tests:
 | Variable | Effect |
 | --- | --- |
 | `BN_INSTALL_DIR` | path to a Binary Ninja installation, so `tests/test_api_conformance.py` can check the API surface instead of skipping |
-| `RPC_TRANSPORT_REACHABILITY_PERF` | reserved for opt-in wall-clock timing assertions; the suite has none today, so setting it changes nothing (any future timing check stays behind it so shared CI runners do not fail on timing) |
+| `RPC_TRANSPORT_REACHABILITY_PERF` | reserved for wall-clock timing assertions; no test is gated on it, so setting it has no effect |
 
 ## License
 

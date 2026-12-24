@@ -159,7 +159,7 @@ def test_huge_int_in_total_folder_fields_serializes(data):
 
 
 def test_output_byte_budget_bounds_the_serialized_report():
-    # Regression: only the cell COUNT was capped, not the serialized SIZE, so a
+    # Regression: the cell count was capped but the serialized size was not, so a
     # grid of long-named cells serialized to gigabytes. With long endpoints and
     # names the grid must be clamped to keep the rendered dict within the byte
     # budget, and the truncation must be recorded, never silent.

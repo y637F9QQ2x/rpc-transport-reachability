@@ -1,20 +1,16 @@
 """Cross the recovered transports with the interface inventory into an exposure grid.
 
-This is the higher-order analysis the plugin adds over the generic IL-search and
-backward-slice primitives an exporter uses to recover its input: it joins the
-protocol-sequence bindings (:mod:`.protseq`) with the registered-interface
-inventory and its ``RPC_IF_*`` flags (:mod:`.interfaces`) into a transport by
-interface matrix, and raises a logic-contradiction flag on each cell and on the
-whole binding.
+Join the protocol-sequence bindings (:mod:`.protseq`) with the
+registered-interface inventory and its ``RPC_IF_*`` flags (:mod:`.interfaces`)
+into a transport-by-interface matrix, and raise a logic-contradiction flag on
+each cell and on the whole binding.
 
-The join is where the bug hides. A single bound protseq is a fact; a single
-interface flag is a fact. Neither alone tells you that an interface the developer
-meant to keep local is answering remote callers. Only crossing the two
-enumerations does. The flags, per the public RPC documentation and CVE-2005-2150:
+The join finds interfaces that the developer meant to keep local but that answer
+remote callers. The flags, per the public RPC documentation and CVE-2005-2150:
 
 * ``raw-tcp-no-endpoint-acl`` - a network-exposed interface reachable over
-  ``ncacn_ip_tcp`` or over an ``RpcServerUseAllProtseqs`` bind-all, whose
-  endpoints carry no endpoint ACL.
+  ``ncacn_ip_tcp`` or an ``RpcServerUseAllProtseqs`` bind-all (a TCP endpoint
+  carries no endpoint ACL).
 * ``null-session-pipe`` - a network-exposed interface over ``ncacn_np`` on a pipe
   treated as anonymously reachable (declared by the input, or by the selected
   null-session profile), where the interface is not ``RPC_IF_ALLOW_SECURE_ONLY``.
@@ -23,12 +19,10 @@ enumerations does. The flags, per the public RPC documentation and CVE-2005-2150
   "Interface Registration Flags").
 * ``unauthenticated-network`` - any network-exposed interface that does not
   require authentication. A registered security callback or interface security
-  descriptor is listed in the cell's ``mitigations`` and reasons; the flag stays,
-  because presence is not strength.
+  descriptor is listed in the cell's ``mitigations`` and reasons, and the flag
+  stays because only their presence is recorded.
 * ``local-only-contradiction`` - an interface that is network-exposed although
-  the same process marks another interface ``RPC_IF_ALLOW_LOCAL_ONLY``: the
-  server author demonstrably knew to keep surfaces local, yet left this one open
-  over a network transport.
+  the same process marks another interface ``RPC_IF_ALLOW_LOCAL_ONLY``.
 
 Matrix-level: ``multiplexed-transport`` (one network transport carries several
 interfaces, the documented RPC default that every registered interface is
@@ -332,11 +326,10 @@ def build_matrix(analysis: Any, *, limits: Limits = DEFAULT_LIMITS,
 
     warnings: List[str] = list(ps_warnings) + list(if_warnings) + profile_warnings
 
-    # The process's local-only INTENT is a property of the whole interface
-    # inventory and is decided before any grid clamp: an interface the caller
-    # marked RPC_IF_ALLOW_LOCAL_ONLY proves the author knew to keep surfaces
-    # local, and that fact must still flag the exposed interfaces even when the
-    # cell budget later drops the local-only one from the rendered grid.
+    # Whether any interface carries RPC_IF_ALLOW_LOCAL_ONLY is decided over the
+    # whole inventory before the grid is clamped, so the contradiction flag on
+    # the exposed interfaces survives when the cell budget drops the local-only
+    # interface from the rendered grid.
     local_only_intent = any(iface.allow_local_only for iface in interfaces_all)
 
     grid_protseqs, interfaces, clamp_warnings, cell_trunc = _clamp_grid(module, protseqs, interfaces_all, limits)
@@ -374,9 +367,8 @@ def build_matrix(analysis: Any, *, limits: Limits = DEFAULT_LIMITS,
 def _summary_flags(protseqs: Tuple[Protseq, ...], cells: "Tuple[Cell, ...] | List[Cell]") -> Tuple[Flag, ...]:
     # Count the network-exposed interfaces per transport in a single pass over
     # the grid, then test each transport against that map. A nested scan
-    # (one O(cells) sum per protseq) is O(protseqs * cells), which on an
-    # all-local-only grid never breaks early and blows up quadratically; this is
-    # O(cells + protseqs).
+    # (one O(cells) sum per protseq) is O(protseqs * cells) and never breaks
+    # early on an all-local-only grid; this is O(cells + protseqs).
     exposed_per_protseq: dict = {}
     for cell in cells:
         if cell.exposure is Exposure.NETWORK_EXPOSED:
