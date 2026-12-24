@@ -19,8 +19,8 @@ when the protocol sequence is missing or not recognized; see Exposure below) and
 sets these flags:
 
 - `raw-tcp-no-endpoint-acl`: a network-exposed interface reachable over
-  `ncacn_ip_tcp`, or over an `RpcServerUseAllProtseqs` bind-all, which includes
-  a TCP endpoint; a TCP endpoint carries no endpoint ACL;
+  `ncacn_ip_tcp`, or over an `RpcServerUseAllProtseqs` bind-all, which the plugin
+  treats as including TCP; TCP endpoints carry no endpoint ACL;
 - `null-session-pipe`: a network-exposed interface over `ncacn_np` on a pipe
   treated as anonymously reachable (declared by the input, or by the selected
   null-session profile), where the interface is not secure-only. A secure-only
@@ -165,7 +165,7 @@ full matrix.
 | `network-exposed` | a network transport reaches this interface from off the host |
 | `local-enforced` | network transport bound, but `RPC_IF_ALLOW_LOCAL_ONLY` makes the runtime reject remote calls |
 | `local-only` | the transport is local (`ncalrpc`) |
-| `unknown` | the protocol sequence was not recognized, so reachability is undetermined |
+| `unknown` | the protocol sequence is missing or not recognized, so reachability is undetermined |
 
 ## Settings
 
@@ -197,9 +197,10 @@ Settings live under `Settings > RPC Transport Reachability`:
   bind-all; the exact per-host set of transports it opens is not enumerated.
   `RpcServerUseAllProtseqsIf` is modeled the same way unless the interface's
   IDL endpoint table is supplied.
-- `multiplexed-transport` follows from a documented default of the RPC runtime
-  (every registered interface is reachable over any registered endpoint), so
-  the plugin reports it once for the whole matrix.
+- `multiplexed-transport` is a matrix-level summary, not a per-server defect: the
+  code sets it once for the whole matrix when a network transport carries more
+  than one network-exposed interface, which follows the documented RPC default
+  that every registered interface is reachable over any registered endpoint.
 
 ## Prior art
 
@@ -258,7 +259,7 @@ Opt-in environment variables for the tests:
 | Variable | Effect |
 | --- | --- |
 | `BN_INSTALL_DIR` | path to a Binary Ninja installation, so `tests/test_api_conformance.py` can check the API surface instead of skipping |
-| `RPC_TRANSPORT_REACHABILITY_PERF` | reserved for wall-clock timing assertions; no test is gated on it, so setting it has no effect |
+| `RPC_TRANSPORT_REACHABILITY_PERF` | reserved for wall-clock timing assertions; no test is gated on it today, so setting it has no effect, but any future timing check stays behind it so shared CI runners do not fail on timing |
 
 ## License
 

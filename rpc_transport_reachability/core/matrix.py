@@ -9,8 +9,8 @@ The join surfaces interfaces that answer remote callers. The flags, per the
 public RPC documentation and CVE-2005-2150:
 
 * ``raw-tcp-no-endpoint-acl`` - a network-exposed interface reachable over
-  ``ncacn_ip_tcp``, or over an ``RpcServerUseAllProtseqs`` bind-all, which
-  includes a TCP endpoint; a TCP endpoint carries no endpoint ACL.
+  ``ncacn_ip_tcp``, or over an ``RpcServerUseAllProtseqs`` bind-all, which the
+  plugin treats as including TCP; TCP endpoints carry no endpoint ACL.
 * ``null-session-pipe`` - a network-exposed interface over ``ncacn_np`` on a pipe
   treated as anonymously reachable (declared by the input, or by the selected
   null-session profile), where the interface is not ``RPC_IF_ALLOW_SECURE_ONLY``.
