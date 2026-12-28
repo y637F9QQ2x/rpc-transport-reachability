@@ -285,11 +285,19 @@ def parse_interfaces(raw_interfaces: Any, limits: Limits) -> "Tuple[Tuple[Interf
     long_tables: List[int] = []
     bad_tables: List[int] = []
     bad_addresses: List[int] = []
+    null_flags: List[int] = []
     for index, entry in enumerate(processed):
         item = require_mapping(entry, f"interfaces[{index}]")
         parsed = _parse_interface_entry(item, index, limits.max_name_len, limits.max_flags_per_interface,
                                         limits.max_endpoints_per_interface)
         interfaces.append(parsed.iface)
+        # An explicit ``flags: null`` is an exporter saying "not recovered", not
+        # "no flags". It is still read as no flags (exposure stays as computed),
+        # but the assumption is reported instead of applied silently, unless
+        # both deciding flags were supplied as explicit booleans.
+        if ("flags" in item and item.get("flags") is None
+                and not ("allow_local_only" in item and "secure_only" in item)):
+            null_flags.append(index)
         unrecognized = parsed.unrecognized
         if unrecognized and not unrecognized_count:
             first_unrecognized = f"interfaces[{index}] '{unrecognized[0][:_WARN_TOKEN_CHARS]}'"
@@ -306,6 +314,12 @@ def parse_interfaces(raw_interfaces: Any, limits: Limits) -> "Tuple[Tuple[Interf
         warnings.append(
             f"at least {unrecognized_count} unrecognized RPC_IF flag value(s) were kept as given but do "
             f"not affect exposure (first: {first_unrecognized})"
+        )
+    if null_flags:
+        warnings.append(
+            f"at least {len(null_flags)} interface(s) have flags null (not recovered); read as no RPC_IF "
+            f"flags, so RPC_IF_ALLOW_LOCAL_ONLY and RPC_IF_ALLOW_SECURE_ONLY are assumed unset "
+            f"(first: interfaces[{null_flags[0]}])"
         )
     if long_tables:
         truncated = True

@@ -86,9 +86,10 @@ NETWORK_FAMILIES: Tuple[ProtseqFamily, ...] = (
     ProtseqFamily.ALL,
 )
 
-#: Named pipes historically reachable over an anonymous (null) SMB session, from
-#: the Windows ``NullSessionPipes`` defaults and the public "Null Sessions"
-#: documentation. A caller's explicit ``null_session`` field overrides this.
+#: Named pipes historically reachable over an anonymous (null) SMB session,
+#: drawn from NT-era null-session guidance. This is not a copy of any one Windows
+#: release's default ``NullSessionPipes`` value (it omits, for example, trkwks).
+#: A caller's explicit ``null_session`` field overrides this.
 DEFAULT_NULL_SESSION_PIPES = frozenset({
     "netlogon", "lsarpc", "samr", "browser", "srvsvc", "wkssvc", "spoolss",
     "epmapper", "netdfs", "atsvc", "eventlog", "ntsvcs", "scerpc", "winreg",

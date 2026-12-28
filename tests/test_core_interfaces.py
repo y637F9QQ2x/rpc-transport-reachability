@@ -265,3 +265,22 @@ def test_malformed_optional_interface_fields_are_ignored_with_one_warning_each()
     # Required structure stays strict.
     with pytest.raises(ParseError):
         parse_interfaces([{"uuid": "u" * 5000}], Limits())
+
+
+def test_null_flags_are_read_as_none_but_warned():
+    # An exporter that could not recover the RegisterIf flags writes flags: null.
+    # The assumption that no RPC_IF flag is set must be reported, not silent.
+    entries = [
+        {"uuid": "a", "flags": None},
+        {"uuid": "b"},
+        {"uuid": "c", "flags": []},
+        {"uuid": "d", "flags": None, "allow_local_only": False, "secure_only": False},
+    ]
+    interfaces, warnings, truncated, _seen = parse_interfaces(entries, Limits())
+    assert [iface.flags for iface in interfaces] == [(), (), (), ()]
+    assert not interfaces[0].allow_local_only and not interfaces[0].secure_only
+    assert not truncated
+    null_warnings = [w for w in warnings if "flags null" in w]
+    assert len(null_warnings) == 1
+    assert "at least 1 interface(s)" in null_warnings[0]
+    assert "interfaces[0]" in null_warnings[0]
